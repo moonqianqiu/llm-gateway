@@ -3,9 +3,13 @@
 // Agent 把 OpenAI 兼容 base URL 指向 http://127.0.0.1:18888/https://upstream.host/v1，
 // 网关剥离前缀后转发到真实上游；/chat/completions、/responses、/messages 三个端点
 // （/chat/completions 为主，后两个按需）的 429 无限重试，
-// 网关层 5xx（502/503/504 + Cloudflare 52x）与网络层错误共用 max5xxRetries 重试（-1 = 无限）。
+// 网关层 5xx（502/503/504 + Cloudflare 52x + Anthropic 529）与网络层错误共用 max5xxRetries 重试（-1 = 无限）。
 // 另可按 requestRules 改写命中请求的 JSON 请求体顶层字段与请求头。
 package main
+
+// ---------------------------------------------------------------------------
+// 1. imports（固定标准库集合；不引入 errors 包，网关错误用 gatewayError 承载状态码）
+// ---------------------------------------------------------------------------
 
 import (
 	"bytes"
@@ -70,7 +74,7 @@ const (
 	errMsgBodyTooLarge   = "request body too large"
 )
 
-// gatewayError 携带 HTTP 状态码，避免引入 errors 包（§1 的 import 白名单不含它）。
+// gatewayError 携带 HTTP 状态码，避免引入 errors 包（§1 的 import 集合不含它）。
 type gatewayError struct {
 	code int
 	msg  string
@@ -124,13 +128,22 @@ type Config struct {
 	ResponseHeaderTimeoutSec int        `json:"responseHeaderTimeoutSec"`
 	// NonStreamResponseHeaderTimeoutSec 用于非流式请求：响应头要等整段回答生成完才出，
 	// 需要比流式长得多的上限；0 = 不设上限（只受客户端超时约束）。
-	NonStreamResponseHeaderTimeoutSec int  `json:"nonStreamResponseHeaderTimeoutSec"`
-	SmallRetryAfterFixed              bool `json:"smallRetryAfterFixed"`
+	NonStreamResponseHeaderTimeoutSec int `json:"nonStreamResponseHeaderTimeoutSec"`
+	// PassthroughResponseHeaderTimeoutSec 用于透传路径（chat / responses / messages 之外的端点）；
+	// 0 = 回退到 ResponseHeaderTimeoutSec。图片生成等慢接口可单独调大。
+	PassthroughResponseHeaderTimeoutSec int  `json:"passthroughResponseHeaderTimeoutSec"`
+	SmallRetryAfterFixed                bool `json:"smallRetryAfterFixed"`
 	// Max5xxRetries 是 5xx 状态与网络层错误（连接重置 / DNS / EOF / HTTP2 流错误等）
 	// 共用的重试预算；0 = 两者都不重试，-1 = 无限重试（直到成功或客户端断开）。
 	Max5xxRetries          int      `json:"max5xxRetries"`
 	QuotaExhaustedPatterns []string `json:"quotaExhaustedPatterns"`
 	RateLimitPatterns      []string `json:"rateLimitPatterns"`
+	// AmbiguousQuotaPatterns 是「像配额、但不确定是否耗尽」的语义信号，命中后走 ambiguousRamp
+	// 并继续重试；默认 insufficient_quota。单独成列，避免和「明确配额耗尽」混为一谈。
+	AmbiguousQuotaPatterns []string `json:"ambiguousQuotaPatterns"`
+	// ResponseBodyIdleTimeoutSec 是响应体读取的空闲超时（两次 Read 之间最长等待）；
+	// 0 = 不启用，避免把长时间无输出的 SSE 长流误杀。响应头之后生效。
+	ResponseBodyIdleTimeoutSec int `json:"responseBodyIdleTimeoutSec"`
 	// RequestRules 按上游 host + 路径 + 方法匹配，命中后改写请求体顶层字段 / 请求头；
 	// 未命中的请求保持原样转发（透传路径仍是零缓冲流式转发）。
 	RequestRules []RequestRule `json:"requestRules"`
@@ -227,6 +240,15 @@ func (l *Logger) Info(f string, a ...any)  { l.emit(LevelInfo, "[INFO]  ", f, a.
 func (l *Logger) Warn(f string, a ...any)  { l.emit(LevelWarn, "[WARN]  ", f, a...) }
 func (l *Logger) Error(f string, a ...any) { l.emit(LevelError, "[ERROR] ", f, a...) }
 
+// loggerWriter 把 net/http 的 ErrorLog（handler panic / TLS 握手错误等）接到同一份
+// Logger：隐藏窗口启动时 stderr 不可见，只有写进 gateway.log 才能事后排障。
+type loggerWriter struct{ logger *Logger }
+
+func (w loggerWriter) Write(p []byte) (int, error) {
+	w.logger.Error("%s", strings.TrimRight(string(p), "\n"))
+	return len(p), nil
+}
+
 // newLogger 构造日志器：stderr 恒有输出；logFile 非空时同时写入单文件日志，
 // 文件只保留最近 maxLines 行（启动时也会读回旧文件并按上限裁剪）。
 // 每次写入都同步落盘，无需 Close。
@@ -237,7 +259,7 @@ func newLogger(level LogLevel, logFile string, maxLines int) (*Logger, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = io.MultiWriter(os.Stderr, lf)
+		out = io.MultiWriter(lf, os.Stderr)
 	}
 	return &Logger{level: level, out: log.New(out, "", log.LstdFlags)}, nil
 }
@@ -349,15 +371,18 @@ func parseLogLevel(s string) LogLevel {
 // upstreamClients 按请求是否流式选用：
 //   - stream：响应头秒回，可用较短的 ResponseHeaderTimeoutSec 兜底「建连后上游不吭声」；
 //   - nonStream：响应头要等整段生成完才出，用 NonStreamResponseHeaderTimeoutSec，
-//     否则思考超过 2 分钟的长回答会被误杀成 502。
+//     否则思考超过 2 分钟的长回答会被误杀成 502；
+//   - passthrough：chat / responses / messages 之外的端点，默认复用 stream 超时，
+//     可由 PassthroughResponseHeaderTimeoutSec 单独调大（如图片生成）。
 type upstreamClients struct {
-	stream, nonStream *http.Client
+	stream, nonStream, passthrough *http.Client
 }
 
 func newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout time.Duration) *upstreamClients {
 	return &upstreamClients{
-		stream:    newHTTPClient(streamHeaderTimeout),
-		nonStream: newHTTPClient(nonStreamHeaderTimeout),
+		stream:      newHTTPClient(streamHeaderTimeout),
+		nonStream:   newHTTPClient(nonStreamHeaderTimeout),
+		passthrough: newHTTPClient(streamHeaderTimeout),
 	}
 }
 
@@ -391,13 +416,15 @@ func defaultConfig() *Config {
 			DelaysMs:    []int{4000, 6000, 9000, 13500, 20250, 30000},
 			JitterRatio: 0.25,
 		},
-		RetryAfterCapRatio:                4,
-		ResponseHeaderTimeoutSec:          120,
-		NonStreamResponseHeaderTimeoutSec: 600, // 与 openai SDK 默认整请求超时 600s 对齐
-		SmallRetryAfterFixed:              false,
-		Max5xxRetries:                     0,  // 默认不重试 5xx / 网络错误
-		LogFile:                           "", // 默认只写 stderr；shipped config.json 写 gateway.log
-		LogMaxLines:                       100,
+		RetryAfterCapRatio:                  4,
+		ResponseHeaderTimeoutSec:            120,
+		NonStreamResponseHeaderTimeoutSec:   600, // 与 openai SDK 默认整请求超时 600s 对齐
+		PassthroughResponseHeaderTimeoutSec: 0,   // 0 = 回退到 ResponseHeaderTimeoutSec
+		SmallRetryAfterFixed:                false,
+		Max5xxRetries:                       0,  // 默认不重试 5xx / 网络错误
+		ResponseBodyIdleTimeoutSec:          0,  // 默认不启用，避免误杀长空闲 SSE
+		LogFile:                             "", // 默认只写 stderr；shipped config.json 写 gateway.log
+		LogMaxLines:                         100,
 		QuotaExhaustedPatterns: []string{
 			"credit_balance_exhausted",
 			"organization_usage_limit_exceeded",
@@ -413,6 +440,7 @@ func defaultConfig() *Config {
 			"tpm exhausted",
 			"rpm exhausted",
 		},
+		AmbiguousQuotaPatterns: []string{"insufficient_quota"},
 	}
 }
 
@@ -423,10 +451,25 @@ func loadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read config %q: %w", path, err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
+	// json.Decoder.Decode 只消费第一个 JSON 值，尾随垃圾 / 第二个对象 / 顶层 null
+	// 都会被静默接受；这里显式要求「单个 JSON 对象」，与「拼写错误启动即报错」一致。
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("invalid config %q: top-level JSON value must be an object", path)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields() // 键名拼错直接启动失败，与「不静默回退默认值」的设计一致
 	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("invalid config %q: %w", path, err)
+	}
+	var extra json.RawMessage
+	switch err := dec.Decode(&extra); err {
+	case io.EOF:
+		// 正常：第一个对象之后只有空白。
+	case nil:
+		return nil, fmt.Errorf("invalid config %q: multiple top-level JSON values", path)
+	default:
+		return nil, fmt.Errorf("invalid config %q: trailing data after JSON object: %w", path, err)
 	}
 
 	if v := os.Getenv("LISTEN"); v != "" {
@@ -464,6 +507,31 @@ func validateConfig(cfg *Config) error {
 	}
 	if cfg.Max5xxRetries < -1 {
 		return fmt.Errorf("max5xxRetries must be >= -1 (-1 = unlimited), got %d", cfg.Max5xxRetries)
+	}
+	if cfg.PassthroughResponseHeaderTimeoutSec < 0 {
+		return fmt.Errorf("passthroughResponseHeaderTimeoutSec must be >= 0 (0 = fallback to responseHeaderTimeoutSec), got %d", cfg.PassthroughResponseHeaderTimeoutSec)
+	}
+	if cfg.ResponseBodyIdleTimeoutSec < 0 {
+		return fmt.Errorf("responseBodyIdleTimeoutSec must be >= 0 (0 = disabled), got %d", cfg.ResponseBodyIdleTimeoutSec)
+	}
+	// 空 pattern 会让 matchesAny 的 strings.Contains(haystack, "") 恒为真：
+	// 例如 quotaExhaustedPatterns 里一个 "" 就把所有 429 判成配额耗尽、直接停掉重试。
+	// 这里同时 TrimSpace，避免纯空格 pattern 在运行期静默命中。
+	for _, group := range []struct {
+		name     string
+		patterns []string
+	}{
+		{"quotaExhaustedPatterns", cfg.QuotaExhaustedPatterns},
+		{"rateLimitPatterns", cfg.RateLimitPatterns},
+		{"ambiguousQuotaPatterns", cfg.AmbiguousQuotaPatterns},
+	} {
+		for i, p := range group.patterns {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				return fmt.Errorf("%s[%d] must not be empty", group.name, i)
+			}
+			group.patterns[i] = p
+		}
 	}
 	if cfg.LogFile != "" {
 		if cfg.LogMaxLines < 1 || cfg.LogMaxLines > 10000 {
@@ -640,13 +708,26 @@ func main() {
 		log.Fatalf("config error: %v", err)
 	}
 
+	// 先 bind，再建 logger：端口被占用时必须在创建/裁剪 gateway.log 之前失败，
+	// 否则第二个实例会读走运行实例的日志快照并整文件重写，互相覆盖。
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		log.Fatalf("listen error: %v", err)
+	}
+
 	logger, err := newLogger(parseLogLevel(cfg.LogLevel), cfg.LogFile, cfg.LogMaxLines)
 	if err != nil {
+		_ = ln.Close()
 		log.Fatalf("logger error: %v", err)
 	}
 	logger.Info("llm-retry-gateway %s starting (config=%s)", version, *configPath)
 	if cfg.LogFile != "" {
 		logger.Info("log file %s (max_lines=%d)", cfg.LogFile, cfg.LogMaxLines)
+	}
+	if cfg.Max5xxRetries > 20 {
+		// 50 会被完整执行（没有 20 的硬上限）；但总重试窗口可能超过客户端/SDK 的
+		// 整请求 timeout，表现为「只重试了 ~20 次」——提前提示，避免误判成配置被截断。
+		logger.Warn("max5xxRetries=%d is honored (no 20 cap); if retries stop early, check the client/SDK request timeout", cfg.Max5xxRetries)
 	}
 
 	if len(cfg.AllowedUpstreamHosts) == 0 {
@@ -655,10 +736,16 @@ func main() {
 
 	streamHeaderTimeout := time.Duration(cfg.ResponseHeaderTimeoutSec) * time.Second
 	nonStreamHeaderTimeout := time.Duration(cfg.NonStreamResponseHeaderTimeoutSec) * time.Second
+	passthroughHeaderTimeout := streamHeaderTimeout
+	if cfg.PassthroughResponseHeaderTimeoutSec > 0 {
+		passthroughHeaderTimeout = time.Duration(cfg.PassthroughResponseHeaderTimeoutSec) * time.Second
+	}
 
 	// 按配置构造上游 client，经参数传递给各 handler，不使用包级变量。
 	clients := newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout)
-	logger.Info("response_header_timeout stream=%s non_stream=%s", streamHeaderTimeout, nonStreamHeaderTimeout)
+	clients.passthrough = newHTTPClient(passthroughHeaderTimeout)
+	logger.Info("response_header_timeout stream=%s non_stream=%s passthrough=%s",
+		streamHeaderTimeout, nonStreamHeaderTimeout, passthroughHeaderTimeout)
 
 	ctl := newControl(cfg, *configPath, logger)
 	if ctl.enabled {
@@ -671,12 +758,14 @@ func main() {
 			handle(w, r, cfg, logger, clients, ctl)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          log.New(loggerWriter{logger}, "", 0),
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("listening on %s", cfg.Listen)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		// bind 已成功，此时打印 listening 不会再出现「先报监听成功、再报 bind 失败」。
+		logger.Info("listening on %s", ln.Addr())
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
@@ -684,19 +773,25 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
+	exitCode := 0
 	select {
 	case sig := <-sigCh:
 		logger.Info("received signal %v, shutting down...", sig)
 	case <-ctl.done:
 		logger.Info("shutdown requested from control endpoint")
 	case err := <-errCh:
-		log.Printf("server error: %v", err)
+		logger.Error("server error: %v", err)
+		exitCode = 1
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("shutdown error: %v", err)
+		logger.Error("shutdown error: %v", err)
+		exitCode = 1
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
 	}
 }
 
@@ -730,7 +825,7 @@ func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger,
 	if isRetryPath(u.Path) {
 		handleChat(w, r, u, cfg, logger, clients)
 	} else {
-		handlePassthrough(w, r, u, cfg, logger, clients.stream)
+		handlePassthrough(w, r, u, cfg, logger, clients.passthrough)
 	}
 }
 
@@ -792,7 +887,11 @@ func normalizeHost(h string) string {
 // 与 validateConfig 的 listen 校验语义一致，但放行整个回环组，
 // 避免「listen 配 127.0.0.1 而客户端用 localhost」的误杀。
 func isLoopbackHost(h string) bool {
-	return slices.Contains([]string{"127.0.0.1", "::1", "localhost"}, normalizeHost(h))
+	switch normalizeHost(h) {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	}
+	return false
 }
 
 // isStreamRequest 按请求体的 "stream": true 判定——OpenAI（/chat/completions、/responses）
@@ -935,6 +1034,9 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 			bodyBytes, bodyKeys, _ = applyBodyRules(bodyBytes, rules, logger, reqID)
 		}
 		header = r.Header.Clone()
+		// 先把客户端 Connection / Proxy-Connection 里的 token 清掉，再注入规则头：
+		// 否则 forwardWithRetry 里的 prepareUpstreamHeader 会按 token 删掉同名规则头。
+		delHopByHop(header)
 		headerKeys = applyRuleHeaders(header, rules)
 		logger.Info("req=%s rule=%q body_keys=%d header_keys=%d", reqID, ruleNames(rules), bodyKeys, headerKeys)
 	}
@@ -945,8 +1047,11 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 	}
 	resp, err := forwardWithRetry(ctx, u.String(), bodyBytes, header, cfg, logger, reqID, client)
 	if err != nil {
-		writeUpstreamFailure(w, ctx, err)
+		writeUpstreamFailure(w, ctx, logger, reqID, err)
 		return
+	}
+	if cfg.ResponseBodyIdleTimeoutSec > 0 {
+		resp.Body = newIdleTimeoutBody(resp.Body, time.Duration(cfg.ResponseBodyIdleTimeoutSec)*time.Second)
 	}
 	defer resp.Body.Close()
 
@@ -984,7 +1089,7 @@ func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *
 
 	req, err := http.NewRequestWithContext(ctx, r.Method, u.String(), body)
 	if err != nil {
-		writeUpstreamFailure(w, ctx, err)
+		writeUpstreamFailure(w, ctx, logger, reqID, err)
 		return
 	}
 	req.ContentLength = contentLength // 显式设置，避免请求体退化成 chunked
@@ -998,8 +1103,12 @@ func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *
 
 	resp, err := client.Do(req)
 	if err != nil {
-		writeUpstreamFailure(w, ctx, err)
+		writeUpstreamFailure(w, ctx, logger, reqID, err)
 		return
+	}
+	suppressRedirect(resp, logger, reqID, 1)
+	if cfg.ResponseBodyIdleTimeoutSec > 0 {
+		resp.Body = newIdleTimeoutBody(resp.Body, time.Duration(cfg.ResponseBodyIdleTimeoutSec)*time.Second)
 	}
 	defer resp.Body.Close()
 
@@ -1007,12 +1116,13 @@ func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *
 }
 
 // writeUpstreamFailure 透传 / 重试两条路径共用的上游失败出口：客户端已断（ctx 取消）
-// 不写任何响应、静默返回；否则回 502。刻意不带 X-Should-Retry——网关已用尽重试预算
-// 仍然失败，SDK 自己的 max_retries 是最后的兜底。
-func writeUpstreamFailure(w http.ResponseWriter, ctx context.Context, err error) {
+// 不写任何响应、静默返回；否则记 Warn 并回 502。刻意不带 X-Should-Retry——网关已用尽
+// 重试预算仍然失败，SDK 自己的 max_retries 是最后的兜底。
+func writeUpstreamFailure(w http.ResponseWriter, ctx context.Context, logger *Logger, reqID string, err error) {
 	if ctx.Err() != nil {
 		return // 客户端已断，不写任何响应
 	}
+	logger.Warn("req=%s upstream request failed: %v", reqID, err)
 	writeJSONError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
 }
 
@@ -1021,13 +1131,16 @@ func writeUpstreamFailure(w http.ResponseWriter, ctx context.Context, err error)
 // ---------------------------------------------------------------------------
 
 // isGatewayFailure 判定「链路层/网关层故障」：502/503/504（标准网关错误）
-// + Cloudflare 52x 家族 520–526（非 RFC 标准码，Go 标准库无对应常量；
-// 其中 524「源站响应超时」语义同 504）。
-// 共同点：请求未到达应用、或响应未消费任何字节，重放 POST 安全；错误页必为 HTML。
+// + Cloudflare 52x 家族 520–526（非 RFC 标准码，Go 标准库无对应常量；524 语义同 504）
+// + Anthropic 529（overloaded_error）。
+//
+// 注意：502/504 可能在源站已经执行完请求、只是响应没回来时发生；重放 POST 可能让
+// 非幂等接口重复生成/重复计费。这与网络层错误是同一类风险，网关默认重试是可用性
+// 取舍，不是「重放绝对安全」。对计费敏感的非幂等端点，把 max5xxRetries 设为 0。
 // 应用层故障（500 等）不在其列——重试确定性的 bug 毫无意义，保持原样透传。
 func isGatewayFailure(code int) bool {
 	switch code {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 529:
 		return true
 	}
 	return code >= 520 && code <= 526
@@ -1035,12 +1148,19 @@ func isGatewayFailure(code int) bool {
 
 // readBodySnippet 读取 429 / 5xx 响应体的截断副本（上限 max429BodyBytes），供 429 分类
 // 与 5xx HTML 检测共用；读体中断时副本可能缺关键 pattern，留痕便于排障。读完即关 body。
-func readBodySnippet(resp *http.Response, logger *Logger, reqID string, attempt int) ([]byte, bool) {
-	snippet, truncated, err := readLimited(resp.Body, max429BodyBytes)
+func readBodySnippet(resp *http.Response, logger *Logger, reqID string, attempt int, idleTimeout time.Duration) ([]byte, bool) {
+	// body 读取可能卡住（上游发完 header 后不吐 body）；错误响应也必须有界，
+	// 否则重试循环会永远停在读 429/5xx body 上。0 表示不启用空闲超时。
+	var body io.ReadCloser = resp.Body
+	if idleTimeout > 0 {
+		body = newIdleTimeoutBody(body, idleTimeout)
+	}
+	defer body.Close()
+
+	snippet, truncated, err := readLimited(body, max429BodyBytes)
 	if err != nil {
 		logger.Warn("req=%s attempt=%d upstream body read error: %v", reqID, attempt, err)
 	}
-	resp.Body.Close()
 	return snippet, truncated
 }
 
@@ -1097,7 +1217,8 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt)
+			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt,
+				time.Duration(cfg.ResponseBodyIdleTimeoutSec)*time.Second)
 
 			class := classify(bodySnippet, resp.Header, cfg)
 			logger.Info("req=%s attempt=%d status=429 class=%v retry_after=%q upstream=%s",
@@ -1130,7 +1251,8 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 		// 链路层网关错误（502/503/504 + Cloudflare 52x）：按 max5xxRetries 重试（-1 = 无限），
 		// 耗尽后拦截 HTML 包装为 OpenAI 兼容 JSON。判定见 isGatewayFailure。
 		if isGatewayFailure(resp.StatusCode) {
-			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt)
+			bodySnippet, truncated := readBodySnippet(resp, logger, reqID, attempt,
+				time.Duration(cfg.ResponseBodyIdleTimeoutSec)*time.Second)
 
 			retried, err := retryGatewayFailure(ctx, resp, &rampIndex, &hardRetries, cfg, logger, reqID, attempt)
 			if err != nil {
@@ -1142,9 +1264,27 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 			return wrapGatewayFailure(resp, bodySnippet, truncated, logger, reqID), nil
 		}
 
+		// 3xx 原样返回状态码，但摘掉 Location / Content-Location：SDK 若自动跟随，
+		// 会绕过网关的白名单/重试直达 Location 指向的主机（可能把 Authorization 带过去）。
+		suppressRedirect(resp, logger, reqID, attempt)
 		logger.Info("req=%s attempt=%d status=%d final=ok", reqID, attempt, resp.StatusCode)
 		return resp, nil
 	}
+}
+
+// suppressRedirect 保留 3xx 状态码与 body，但移除 Location / Content-Location，
+// 防止下游 SDK 自动跟随重定向绕过网关。重试路径与透传路径共用。
+func suppressRedirect(resp *http.Response, logger *Logger, reqID string, attempt int) {
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return
+	}
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return
+	}
+	logger.Warn("req=%s attempt=%d status=%d redirect_suppressed", reqID, attempt, resp.StatusCode)
+	resp.Header.Del("Location")
+	resp.Header.Del("Content-Location")
 }
 
 // hardRetryExhausted 判断 5xx / 网络错误共用的重试预算是否用尽。
@@ -1205,9 +1345,9 @@ func retryNetworkFailure(ctx context.Context, cause error, rampIndex, hardRetrie
 	delay := computeRampDelay(&cfg.NormalRamp, *rampIndex)
 	(*rampIndex)++ // 与 429 / 5xx 共享，保持退避曲线连续
 
-	logger.Warn("req=%s attempt=%d network_error=%v retry_used=%d/%s ramp_ms=%d sleep_ms=%d before_attempt=%d",
+	logger.Warn("req=%s attempt=%d network_error=%v retry_used=%d/%s sleep_ms=%d before_attempt=%d",
 		reqID, attempt, cause, *hardRetries, retryBudgetLabel(cfg.Max5xxRetries),
-		delay.Milliseconds(), delay.Milliseconds(), attempt+1)
+		delay.Milliseconds(), attempt+1)
 	if !sleepWithContext(ctx, delay) {
 		return false, ctx.Err()
 	}
@@ -1314,7 +1454,7 @@ func classify(bodyBytes []byte, headers http.Header, cfg *Config) Classification
 	if matchesAny(haystack, cfg.RateLimitPatterns) {
 		return ClassRateLimit
 	}
-	if strings.Contains(haystack, "insufficient_quota") {
+	if matchesAny(haystack, cfg.AmbiguousQuotaPatterns) {
 		return ClassAmbiguousQuota
 	}
 	if parseRetryAfter(headers.Get("Retry-After")) > 0 {
@@ -1324,9 +1464,14 @@ func classify(bodyBytes []byte, headers http.Header, cfg *Config) Classification
 }
 
 // matchesAny 大小写不敏感子串匹配任一 pattern（haystack 须已小写化）。
+// pattern 为空时跳过：空串的 strings.Contains 恒为真，会把整类 429 误判成同一类。
 func matchesAny(haystack string, patterns []string) bool {
 	for _, p := range patterns {
-		if strings.Contains(haystack, strings.ToLower(p)) {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		if strings.Contains(haystack, p) {
 			return true
 		}
 	}
@@ -1334,25 +1479,16 @@ func matchesAny(haystack string, patterns []string) bool {
 }
 
 // readLimited 最多读 limit 字节；多读 1 字节以区分「恰好 limit 长」与「被截断」（truncated）。
-func readLimited(body io.Reader, limit int) (buf []byte, truncated bool, err error) {
-	buf = make([]byte, 0, min(limit, 1024))
-	tmp := make([]byte, 1024)
-	for len(buf) <= limit {
-		n, readErr := body.Read(tmp[:min(len(tmp), limit+1-len(buf))])
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return buf, len(buf) > limit, readErr
-		}
+// 读错误时也先截断再返回，保证返回值永远不超过 limit。
+func readLimited(body io.Reader, limit int) ([]byte, bool, error) {
+	if limit < 0 {
+		limit = 0
 	}
+	buf, err := io.ReadAll(io.LimitReader(body, int64(limit)+1))
 	if len(buf) > limit {
-		return buf[:limit], true, nil
+		return buf[:limit], true, err
 	}
-	return buf, false, nil
+	return buf, false, err
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,6 +1559,56 @@ func capRetryAfter(retryAfter string, ramp *RampConfig, capRatio int) time.Durat
 // ---------------------------------------------------------------------------
 // 10. 流式透传 / Header / 错误响应
 // ---------------------------------------------------------------------------
+
+// idleTimeoutBody 在两次 Read 之间超过 timeout 没有数据时关闭底层 body：
+// ResponseHeaderTimeout 只覆盖到响应头，上游发完头后挂起 body 会一直占着 handler；
+// 这里用空闲计时器把死连接踢掉。timeout <= 0 时调用方不应包装（SSE 长空闲合法）。
+type idleTimeoutBody struct {
+	body    io.ReadCloser
+	timeout time.Duration
+	timer   *time.Timer
+	mu      sync.Mutex
+	closed  bool
+}
+
+func newIdleTimeoutBody(body io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	if timeout <= 0 {
+		return body
+	}
+	b := &idleTimeoutBody{body: body, timeout: timeout}
+	b.timer = time.AfterFunc(timeout, func() {
+		b.mu.Lock()
+		if !b.closed {
+			b.closed = true
+			_ = b.body.Close()
+		}
+		b.mu.Unlock()
+	})
+	return b
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	b.timer.Reset(b.timeout)
+	b.mu.Unlock()
+	return b.body.Read(p)
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	b.timer.Stop()
+	b.mu.Unlock()
+	return b.body.Close()
+}
 
 func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, logger *Logger, reqID string) {
 	delHopByHop(resp.Header)
@@ -1560,6 +1746,9 @@ func (c *Control) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// 防 clickjacking：X-Control 挡跨站 fetch，但挡不住 iframe 内的真实点击。
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		_, _ = io.WriteString(w, controlPageHTML)
 	case "/__control/status":
 		if !c.requireControl(w, r, http.MethodGet) {

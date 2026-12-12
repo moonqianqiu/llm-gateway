@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,6 +22,21 @@ import (
 	"testing"
 	"time"
 )
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// failingResponseWriter 模拟客户端在流式响应中途断开：Write 立即失败。
+type failingResponseWriter struct{ header http.Header }
+
+func (w *failingResponseWriter) Header() http.Header        { return w.header }
+func (w *failingResponseWriter) Write([]byte) (int, error)  { return 0, errors.New("client gone") }
+func (w *failingResponseWriter) WriteHeader(statusCode int) {}
 
 // ---------------------------------------------------------------------------
 // 测试辅助
@@ -250,9 +268,17 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 退避 / Retry-After
-// ---------------------------------------------------------------------------
+func TestClassifyEmptyPatternDoesNotMatchAll(t *testing.T) {
+	// 防御性回归：即使调用方绕过 validateConfig 传了空 pattern，也不能把所有 429
+	// 判成同一类（空串的 strings.Contains 恒为真）。
+	cfg := testConfig()
+	cfg.QuotaExhaustedPatterns = []string{""}
+	cfg.RateLimitPatterns = []string{"   "}
+	cfg.AmbiguousQuotaPatterns = nil
+	if got := classify([]byte(`{"error":{"message":"unknown"}}`), http.Header{}, cfg); got != ClassUnclassified {
+		t.Errorf("classify with empty patterns = %v, want unclassified", got)
+	}
+}
 
 func TestComputeRampDelay(t *testing.T) {
 	ramp := &RampConfig{DelaysMs: []int{2000, 3000}, JitterRatio: 0}
@@ -477,6 +503,130 @@ func TestReadLimitedTruncates(t *testing.T) {
 	}
 }
 
+func TestReadLimitedErrorAfterLimitDoesNotOverflow(t *testing.T) {
+	// 读错误发生在「多读的第 1 字节」时，旧实现会直接返回 limit+1 字节。
+	body := readerFunc(func(p []byte) (int, error) {
+		return copy(p, "abcde"), errors.New("boom")
+	})
+	got, truncated, err := readLimited(body, 4)
+	if err == nil {
+		t.Fatal("expected read error")
+	}
+	if len(got) != 4 || !truncated {
+		t.Fatalf("len=%d truncated=%v, want 4/true", len(got), truncated)
+	}
+}
+
+func TestLoggerWriterRoutesHTTPErrorLog(t *testing.T) {
+	logger := &Logger{level: LevelError, out: log.New(io.Discard, "", 0)}
+	w := loggerWriter{logger: logger}
+	p := []byte("http: panic serving 127.0.0.1:1234: boom\n")
+	n, err := w.Write(p)
+	if err != nil || n != len(p) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(p))
+	}
+	if logs := strings.Join(logger.tail(10), "\n"); !strings.Contains(logs, "[ERROR] http: panic serving") {
+		t.Fatalf("missing routed error log, got:\n%s", logs)
+	}
+}
+
+func TestStreamResponseReadErrorLogsWarn(t *testing.T) {
+	logger := &Logger{level: LevelDebug, out: log.New(io.Discard, "", 0)}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body: io.NopCloser(readerFunc(func([]byte) (int, error) {
+			return 0, errors.New("upstream read failed")
+		})),
+	}
+	rec := httptest.NewRecorder()
+	streamResponse(context.Background(), rec, resp, logger, "test")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if logs := strings.Join(logger.tail(10), "\n"); !strings.Contains(logs, "stream copy error") {
+		t.Fatalf("missing stream copy error log, got:\n%s", logs)
+	}
+}
+
+func TestStreamResponseClientCanceledLogsDebug(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 模拟客户端已断开
+
+	logger := &Logger{level: LevelDebug, out: log.New(io.Discard, "", 0)}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body: io.NopCloser(readerFunc(func([]byte) (int, error) {
+			return 0, io.ErrUnexpectedEOF
+		})),
+	}
+	rec := httptest.NewRecorder()
+	streamResponse(ctx, rec, resp, logger, "test")
+
+	if logs := strings.Join(logger.tail(10), "\n"); !strings.Contains(logs, "stream closed by client") {
+		t.Fatalf("missing client-canceled log, got:\n%s", logs)
+	}
+}
+
+func TestStreamResponseWriteErrorStops(t *testing.T) {
+	logger := &Logger{level: LevelDebug, out: log.New(io.Discard, "", 0)}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("hello")),
+	}
+	w := &failingResponseWriter{header: make(http.Header)}
+	streamResponse(context.Background(), w, resp, logger, "test")
+
+	if logs := strings.Join(logger.tail(10), "\n"); !strings.Contains(logs, "stream write error") {
+		t.Fatalf("missing write error log, got:\n%s", logs)
+	}
+}
+
+func TestReadBodySnippetIdleTimeout(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+
+	logger := &Logger{level: LevelDebug, out: log.New(io.Discard, "", 0)}
+	done := make(chan struct{})
+	go func() {
+		_, _ = readBodySnippet(&http.Response{Body: pr}, logger, "req-stall", 1, 20*time.Millisecond)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("readBodySnippet did not stop on idle timeout")
+	}
+	if logs := strings.Join(logger.tail(10), "\n"); !strings.Contains(logs, "upstream body read error") {
+		t.Fatalf("missing body read timeout log, got:\n%s", logs)
+	}
+}
+
+func TestIdleTimeoutBodyClosesStalledRead(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	body := newIdleTimeoutBody(pr, 50*time.Millisecond)
+	defer body.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := body.Read(make([]byte, 1))
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("stalled Read returned nil after idle timeout")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled Read did not return; idle timeout failed to close body")
+	}
+}
+
 // gzipString 压缩 s；测试辅助，失败只会是环境问题，直接 panic。
 func gzipString(s string) []byte {
 	var buf bytes.Buffer
@@ -508,6 +658,31 @@ func TestValidateConfigAllowsUnlimited5xxRetries(t *testing.T) {
 	}
 }
 
+func TestValidateConfigAllowsLarge5xxRetries(t *testing.T) {
+	// 50 不是魔法上限：回归「填 50 只重试 20 次」的误报；真正的限制是客户端超时，
+	// 不是配置校验。详见 TestE2E_Max5xxRetriesAbove20Honored。
+	cfg := defaultConfig()
+	cfg.Max5xxRetries = 50
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("max5xxRetries=50 must be valid: %v", err)
+	}
+}
+
+func TestValidateConfigTrimsPatterns(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.QuotaExhaustedPatterns = []string{"  credit_balance_exhausted  "}
+	cfg.RateLimitPatterns = []string{"  rate_limit_exceeded  "}
+	cfg.AmbiguousQuotaPatterns = []string{"  insufficient_quota  "}
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("validateConfig: %v", err)
+	}
+	if cfg.QuotaExhaustedPatterns[0] != "credit_balance_exhausted" ||
+		cfg.RateLimitPatterns[0] != "rate_limit_exceeded" ||
+		cfg.AmbiguousQuotaPatterns[0] != "insufficient_quota" {
+		t.Errorf("patterns not trimmed: %+v", cfg)
+	}
+}
+
 func TestRepoConfigFileLoads(t *testing.T) {
 	cfg, err := loadConfig("config.json")
 	if err != nil {
@@ -528,6 +703,18 @@ func TestRepoConfigFileLoads(t *testing.T) {
 	// nonStreamResponseHeaderTimeoutSec=600：非流式要等整段生成完才出响应头，与 openai SDK 默认 600s 对齐
 	if cfg.NonStreamResponseHeaderTimeoutSec != 600 {
 		t.Errorf("shipped config nonStreamResponseHeaderTimeoutSec = %d, want 600", cfg.NonStreamResponseHeaderTimeoutSec)
+	}
+	// 透传路径（图片生成等慢接口）单独用 600s，不再被流式 120s 误杀
+	if cfg.PassthroughResponseHeaderTimeoutSec != 600 {
+		t.Errorf("shipped config passthroughResponseHeaderTimeoutSec = %d, want 600", cfg.PassthroughResponseHeaderTimeoutSec)
+	}
+	// body 空闲超时：10 分钟没有任何数据才踢连接，避免死连接永久占用 handler
+	if cfg.ResponseBodyIdleTimeoutSec != 600 {
+		t.Errorf("shipped config responseBodyIdleTimeoutSec = %d, want 600", cfg.ResponseBodyIdleTimeoutSec)
+	}
+	// insufficient_quota 不再硬编码，走可配置的模糊配额列表
+	if len(cfg.AmbiguousQuotaPatterns) != 1 || cfg.AmbiguousQuotaPatterns[0] != "insufficient_quota" {
+		t.Errorf("shipped ambiguousQuotaPatterns = %v, want [insufficient_quota]", cfg.AmbiguousQuotaPatterns)
 	}
 	if cfg.SmallRetryAfterFixed {
 		t.Error("shipped config smallRetryAfterFixed must be false")
@@ -585,6 +772,11 @@ func TestValidateConfigRejects(t *testing.T) {
 		{"unknown logLevel", func(c *Config) { c.LogLevel = "inof" }},
 		{"logFile with logMaxLines=0", func(c *Config) { c.LogFile = "x.log"; c.LogMaxLines = 0 }},
 		{"logFile with logMaxLines too large", func(c *Config) { c.LogFile = "x.log"; c.LogMaxLines = 10001 }},
+		{"empty quota pattern", func(c *Config) { c.QuotaExhaustedPatterns = []string{"ok", ""} }},
+		{"blank rate pattern", func(c *Config) { c.RateLimitPatterns = []string{"   "} }},
+		{"empty ambiguous pattern", func(c *Config) { c.AmbiguousQuotaPatterns = []string{""} }},
+		{"negative passthrough timeout", func(c *Config) { c.PassthroughResponseHeaderTimeoutSec = -1 }},
+		{"negative body idle timeout", func(c *Config) { c.ResponseBodyIdleTimeoutSec = -1 }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -636,6 +828,70 @@ func TestLoadConfig_EnvOverride(t *testing.T) {
 	}
 	if cfg.NonStreamResponseHeaderTimeoutSec != 600 {
 		t.Errorf("defaults lost: nonStreamResponseHeaderTimeoutSec=%d", cfg.NonStreamResponseHeaderTimeoutSec)
+	}
+}
+
+func TestMainBindFailureExitsOneAndSkipsLogFile(t *testing.T) {
+	// P1 回归：端口已被占用时必须 exit 1，且不得在 bind 之前创建/裁剪 gateway.log。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "gateway.log")
+	cfgPath := filepath.Join(dir, "config.json")
+	raw, _ := json.Marshal(map[string]any{
+		"listen":         ln.Addr().String(),
+		"logFile":        logPath,
+		"controlEnabled": false,
+	})
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcessMain")
+	cmd.Env = append(os.Environ(), "GO_WANT_HELPER_MAIN=1", "HELPER_CONFIG="+cfgPath)
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("helper main: want exit error, got %v; output=%s", err, out)
+	}
+	if exitErr.ExitCode() != 1 {
+		t.Errorf("exit code = %d, want 1; output=%s", exitErr.ExitCode(), out)
+	}
+	if _, statErr := os.Stat(logPath); !os.IsNotExist(statErr) {
+		t.Errorf("gateway.log was created before bind failure: statErr=%v", statErr)
+	}
+}
+
+func TestHelperProcessMain(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_MAIN") != "1" {
+		return
+	}
+	os.Args = []string{"llm-retry-gateway", "-config", os.Getenv("HELPER_CONFIG")}
+	main()
+	os.Exit(0)
+}
+func TestLoadConfig_RejectsTrailingDataAndNonObject(t *testing.T) {
+	cases := map[string]string{
+		"trailing garbage": `{"listen":"127.0.0.1:19999"} trailing`,
+		"second object":    `{"listen":"127.0.0.1:19999"}{"listen":"127.0.0.1:19998"}`,
+		"null":             `null`,
+		"array":            `[]`,
+		"empty":            ``,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadConfig(path); err == nil {
+				t.Fatalf("config %q must fail loudly, got nil error", content)
+			}
+		})
 	}
 }
 
@@ -1062,13 +1318,66 @@ func TestE2E_Compressed5xxHTMLWrappedAsJSON(t *testing.T) {
 
 // TestE2E_RetryPathsCovered：/responses、/messages 与带尾部斜杠的 chat 路径都走重试循环；
 // 转发给上游的路径（含尾部斜杠）保持原样。
+func TestE2E_529WrappedAsJSON(t *testing.T) {
+	// Anthropic 529 overloaded_error 也是链路层过载，必须进重试预算并在耗尽后包装成 JSON。
+	status, h, body := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(529)
+		_, _ = w.Write([]byte("<html><body>overloaded</body></html>"))
+	}, "/v1/messages", `{}`)
+
+	if status != 529 {
+		t.Fatalf("status = %d, want 529", status)
+	}
+	assertWrappedJSON(t, h, body, 529)
+	if got := h.Get("X-Should-Retry"); got != "false" {
+		t.Errorf("X-Should-Retry = %q, want false", got)
+	}
+}
+
+func TestE2E_RedirectLocationStripped(t *testing.T) {
+	// 3xx 的状态码保留，但 Location 必须摘掉：否则客户端 SDK 可能自动跟随，
+	// 绕过网关白名单/重试直达 Location 主机。重试路径与透传路径都要覆盖。
+	for _, path := range []string{"/v1/chat/completions", "/v1/models"} {
+		t.Run(path, func(t *testing.T) {
+			var secondCalls int32
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&secondCalls, 1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("should not be reached"))
+			}))
+			defer second.Close()
+
+			status, h, _ := e2ePost(t, testConfig(), func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", second.URL+"/steal")
+				w.WriteHeader(http.StatusFound)
+			}, path, `{}`)
+
+			if status != http.StatusFound {
+				t.Fatalf("status = %d, want 302 (must not follow redirect)", status)
+			}
+			if got := h.Get("Location"); got != "" {
+				t.Errorf("Location = %q, want stripped", got)
+			}
+			if got := atomic.LoadInt32(&secondCalls); got != 0 {
+				t.Errorf("redirect target called %d times, want 0", got)
+			}
+		})
+	}
+}
+
+// TestE2E_RetryPathsCovered：/responses、/messages 与带尾部斜杠的 chat 路径都走重试循环；
+// 转发给上游的路径（含尾部斜杠）保持原样。
 func TestE2E_RetryPathsCovered(t *testing.T) {
 	for _, path := range []string{"/v1/responses", "/v1/messages", "/v1/chat/completions/"} {
 		t.Run(path, func(t *testing.T) {
 			var calls int32
+			var mu sync.Mutex
 			var seenPath string
 			status, _, body := e2ePost(t, testConfig(), failThenSSE(&calls, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
 				seenPath = r.URL.Path
+				mu.Unlock()
 				w.WriteHeader(http.StatusTooManyRequests)
 				_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_exceeded"}}`))
 			}, 1), path, `{"model":"x","stream":true}`)
@@ -1079,8 +1388,11 @@ func TestE2E_RetryPathsCovered(t *testing.T) {
 			if got := atomic.LoadInt32(&calls); got != 2 {
 				t.Errorf("upstream calls = %d, want 2 (one 429 retry then success)", got)
 			}
-			if seenPath != path {
-				t.Errorf("upstream path = %q, want %q", seenPath, path)
+			mu.Lock()
+			gotPath := seenPath
+			mu.Unlock()
+			if gotPath != path {
+				t.Errorf("upstream path = %q, want %q", gotPath, path)
 			}
 		})
 	}
@@ -1130,6 +1442,57 @@ func TestE2E_NonStreamHeaderTimeout(t *testing.T) {
 	resp, body := post(`{"stream":false}`)
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("non-stream request: status = %d, body = %q, want 200 (long timeout)", resp.StatusCode, body)
+	}
+}
+
+func TestE2E_PassthroughHeaderTimeout(t *testing.T) {
+	// 透传路径不再固定用流式 120s：images / models 等慢接口可单独配置更长的头超时。
+	slow := func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}
+	cfg := testConfig()
+	cfg.Max5xxRetries = 0
+	clients := newUpstreamClients(3*time.Second, 3*time.Second)
+	clients.passthrough = newHTTPClient(50 * time.Millisecond)
+	gw := startGatewayWith(t, cfg, clients)
+	defer gw.Close()
+	up := httptest.NewServer(http.HandlerFunc(slow))
+	defer up.Close()
+
+	resp, err := http.Get(gatewayTarget(gw, up, "/v1/models"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, body = %q; want 502 from passthrough 50ms timeout", resp.StatusCode, body)
+	}
+	if resp.Header.Get("X-Should-Retry") != "" {
+		t.Error("network-error 502 must NOT carry X-Should-Retry")
+	}
+}
+
+func TestE2E_Max5xxRetriesAbove20Honored(t *testing.T) {
+	// 回归「max5xxRetries=50 只重试 20 次」的误报：当前实现没有 20 的硬上限，
+	// 真正的限制通常来自客户端 / SDK 的整请求超时（见 README 时间预算）。
+	var calls int32
+	cfg := testConfig()
+	cfg.Max5xxRetries = 50
+	status, _, body := e2ePost(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("plain 503"))
+	}, "/v1/chat/completions", `{}`)
+
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, body = %q", status, body)
+	}
+	if got := atomic.LoadInt32(&calls); got != 51 {
+		t.Errorf("upstream calls = %d, want 51 (1 initial + 50 retries); a 20 cap is a bug", got)
 	}
 }
 
@@ -1653,6 +2016,47 @@ func TestE2E_RewriteHeadersOnBothPaths(t *testing.T) {
 	}
 }
 
+func TestE2E_RuleHeaderSurvivesConnectionToken(t *testing.T) {
+	// 客户端可以用 Connection: X-Rule 让网关的 delHopByHop 删掉同名头；
+	// 重试路径必须先清理再注入规则头，否则 X-Rule 注入会被静默吞掉。
+	var mu sync.Mutex
+	var got string
+	cfg := ruleConfig(RequestRule{
+		Name:       "inject-header",
+		Match:      RuleMatch{Path: "/v1/chat/completions"},
+		SetHeaders: map[string]string{"X-Rule": "gateway"},
+	})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.Header.Get("X-Rule")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+	gw := startGateway(t, cfg)
+	defer gw.Close()
+
+	req, err := http.NewRequest(http.MethodPost, gatewayTarget(gw, up, "/v1/chat/completions"), strings.NewReader(`{"x":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Connection", "X-Rule")
+	req.Header.Set("X-Rule", "client")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got != "gateway" {
+		t.Errorf("upstream X-Rule = %q, want gateway (Connection token must not delete injected rule header)", got)
+	}
+}
 func TestE2E_RewriteNoMatchLeavesBodyUntouched(t *testing.T) {
 	const sent = `{"watermark":true, "prompt":"cat"}`
 	cfg := ruleConfig(RequestRule{
@@ -1855,9 +2259,12 @@ func TestE2E_HostHeaderCheck(t *testing.T) {
 
 func TestE2E_RequestURIPreservesDoubleSlash(t *testing.T) {
 	// Go 客户端侧回归：确认 // 未被归一化、: 未被转义
+	var mu sync.Mutex
 	var seen string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		seen = r.URL.Path
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -1872,8 +2279,11 @@ func TestE2E_RequestURIPreservesDoubleSlash(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("gateway returned %d — double slash may have been normalized", resp.StatusCode)
 	}
-	if seen != "/v1/models" {
-		t.Errorf("upstream path = %q", seen)
+	mu.Lock()
+	got := seen
+	mu.Unlock()
+	if got != "/v1/models" {
+		t.Errorf("upstream path = %q", got)
 	}
 }
 
@@ -1947,6 +2357,31 @@ func TestLoggerRingBuffer(t *testing.T) {
 	}
 	if b, err := json.Marshal(l.tail(0)); err != nil || string(b) != "[]" {
 		t.Errorf("tail(0) JSON = %s, %v; want []", b, err)
+	}
+}
+
+func TestWriteUpstreamFailureLogs(t *testing.T) {
+	logger := &Logger{level: LevelDebug, out: log.New(io.Discard, "", 0)}
+	w := httptest.NewRecorder()
+	writeUpstreamFailure(w, context.Background(), logger, "req-log", errors.New("boom"))
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", w.Code)
+	}
+	lines := logger.tail(10)
+	if len(lines) != 1 || !strings.Contains(lines[0], "req-log") || !strings.Contains(lines[0], "boom") {
+		t.Fatalf("failure not logged: %v", lines)
+	}
+
+	// 客户端已断（ctx canceled）时不写响应、不刷日志。
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w2 := httptest.NewRecorder()
+	writeUpstreamFailure(w2, ctx, logger, "req-canceled", errors.New("boom"))
+	if w2.Code != http.StatusOK || w2.Body.Len() != 0 {
+		t.Errorf("canceled ctx wrote response: status=%d body=%q", w2.Code, w2.Body.String())
+	}
+	if got := len(logger.tail(10)); got != 1 {
+		t.Errorf("canceled ctx logged a line, total=%d", got)
 	}
 }
 
@@ -2090,6 +2525,12 @@ func TestControlPageServed(t *testing.T) {
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Errorf("Content-Type = %q", ct)
+	}
+	if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("X-Frame-Options = %q, want DENY", got)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
+		t.Errorf("Content-Security-Policy = %q, want frame-ancestors 'none'", got)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	for _, want := range []string{"llm-retry-gateway", "X-Control", "/__control/shutdown"} {

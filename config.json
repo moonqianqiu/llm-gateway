@@ -23,6 +23,8 @@
   "retryAfterCapRatio": 4,
   "responseHeaderTimeoutSec": 120,
   "nonStreamResponseHeaderTimeoutSec": 600,
+  "passthroughResponseHeaderTimeoutSec": 600,
+  "responseBodyIdleTimeoutSec": 600,
   "smallRetryAfterFixed": false,
   "max5xxRetries": 5,
   "quotaExhaustedPatterns": [
@@ -39,6 +41,9 @@
     "concurrency_rate_limit_exceeded",
     "tpm exhausted",
     "rpm exhausted"
+  ],
+  "ambiguousQuotaPatterns": [
+    "insufficient_quota"
   ],
   "requestRules": [
     {
