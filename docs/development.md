@@ -43,11 +43,11 @@ go test ./... -v
 发一个版本：
 
 ```bash
-git tag -a v0.4.2 -m "v0.4.2"
-git push origin v0.4.2
+git tag -a v0.5.0 -m "v0.5.0"
+git push origin v0.5.0
 ```
 
-发版前先在 `CHANGELOG.md` 里写好该版本章节（`## [0.4.2] - YYYY-MM-DD`），Release 说明会直接取这一段；`main.go` 中的 `version` 默认值也同步改成同一个号。`-version` 与 `/__control/status` 会返回运行中实例的版本。
+发版前先在 `CHANGELOG.md` 里写好该版本章节（`## [0.5.0] - YYYY-MM-DD`），Release 说明会直接取这一段；`main.go` 中的 `version` 默认值也同步改成同一个号。`-version` 与 `/__control/status` 会返回运行中实例的版本。
 
 `release.yml` 显式声明了 `permissions: contents: write`——仓库默认的 workflow 权限是只读，不声明会导致创建 Release 失败。
 

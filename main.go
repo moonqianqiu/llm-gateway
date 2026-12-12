@@ -42,7 +42,7 @@ import (
 
 // version 是网关版本号。Release 工作流用 -ldflags "-X main.version=<tag>" 注入；
 // 源码里的默认值供本地 go build / go run 使用，发版时与 tag 保持一致。
-var version = "0.4.2"
+var version = "0.5.0"
 
 const max429BodyBytes = 64 << 10 // 65536，429 分类 / 5xx HTML 检测共用的响应体读取上限，与 maxBodyBytes 解耦
 

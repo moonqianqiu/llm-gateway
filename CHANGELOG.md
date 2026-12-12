@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### 新增
 
 - Gemini / Vertex 原生端点 `:generateContent`、`:streamGenerateContent` 接入重试链路：429 无限重试、5xx / 网络错误共用 `max5xxRetries` 预算、请求体缓冲重放，与 `/chat/completions` 等端点一致。
