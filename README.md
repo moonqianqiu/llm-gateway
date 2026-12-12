@@ -45,7 +45,7 @@ go build -o llm-retry-gateway.exe .
 
 ```bash
 ./llm-retry-gateway.exe -version
-# llm-retry-gateway 0.4.1
+# llm-retry-gateway 0.4.2
 ```
 
 发版时版本号由 `release.yml` 按 tag 通过 `-ldflags "-X main.version=<tag>"` 注入；本地 `go build` 取 `main.go` 中 `version` 的默认值。版本历史见 [CHANGELOG.md](CHANGELOG.md)。

@@ -20,7 +20,9 @@ go test ./... -v
 
 新增回归：
 
-- 严格配置（尾随垃圾 / 第二个对象 / `null` / 数组）、空 pattern 拒绝与防御性跳过、`readLimited` 读错误不超上限；
+- 严格配置（尾随垃圾 / 第二个对象 / `null` / 数组 / 顶层字段 `null`）、空 pattern 拒绝与防御性跳过、`readLimited` 读错误不超上限；
+- URL 日志与 502 错误响应脱敏（移除 userinfo / query）、超大 `Retry-After` 饱和后正常封顶、四个时长配置的 Duration 溢出防护；
+- 裸主机名严格校验（拒绝 userinfo / query / 非法端口）、规则请求头控制字符与完整逐跳头列表拒绝、重试路径非 POST 返回 405；
 - Anthropic 529 重试并包装、3xx `Location` 摘除（chat 与 passthrough 两条路径）；
 - 透传路径独立响应头超时、`max5xxRetries=50` 实际 51 次尝试（不存在 20 硬上限）；
 - 响应体空闲超时（stage-2 与 429/5xx 错误体）、规则头不被客户端 `Connection` token 删除；
@@ -41,11 +43,11 @@ go test ./... -v
 发一个版本：
 
 ```bash
-git tag -a v0.4.1 -m "v0.4.1"
-git push origin v0.4.1
+git tag -a v0.4.2 -m "v0.4.2"
+git push origin v0.4.2
 ```
 
-发版前先在 `CHANGELOG.md` 里写好该版本章节（`## [0.4.1] - YYYY-MM-DD`），Release 说明会直接取这一段；`main.go` 中的 `version` 默认值也同步改成同一个号。`-version` 与 `/__control/status` 会返回运行中实例的版本。
+发版前先在 `CHANGELOG.md` 里写好该版本章节（`## [0.4.2] - YYYY-MM-DD`），Release 说明会直接取这一段；`main.go` 中的 `version` 默认值也同步改成同一个号。`-version` 与 `/__control/status` 会返回运行中实例的版本。
 
 `release.yml` 显式声明了 `permissions: contents: write`——仓库默认的 workflow 权限是只读，不声明会导致创建 Release 失败。
 

@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 // ---------------------------------------------------------------------------
@@ -41,7 +42,7 @@ import (
 
 // version 是网关版本号。Release 工作流用 -ldflags "-X main.version=<tag>" 注入；
 // 源码里的默认值供本地 go build / go run 使用，发版时与 tag 保持一致。
-var version = "0.4.1"
+var version = "0.4.2"
 
 const max429BodyBytes = 64 << 10 // 65536，429 分类 / 5xx HTML 检测共用的响应体读取上限，与 maxBodyBytes 解耦
 
@@ -56,6 +57,9 @@ const maxRampDelayMs = 600_000
 // maxRetryAfterCapRatio 是 retryAfterCapRatio 上限。封顶 = max(delaysMs) × 该值，
 // 再大同样会在 Duration 乘法里溢出（溢出后 capRetryAfter 只能放弃封顶）。
 const maxRetryAfterCapRatio = 1000
+
+// maxTimeoutSeconds 是秒数配置转换为 time.Duration 前的安全上限，避免乘法溢出成负时长。
+const maxTimeoutSeconds = int64((1<<63 - 1) / int64(time.Second))
 
 // shutdownGrace 是优雅停止时给在途请求的收尾窗口；到点仍未结束就取消它们。
 const shutdownGrace = 5 * time.Second
@@ -475,6 +479,17 @@ func loadConfig(path string) (*Config, error) {
 	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("invalid config %q: %w", path, err)
 	}
+	// JSON null 解码进已有结构体时会静默保留默认值，容易把配置错误伪装成成功。
+	// 只检查顶层字段；setBody 的任意 JSON 值（包括 null）仍是合法规则内容。
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, fmt.Errorf("invalid config %q: %w", path, err)
+	}
+	for name, value := range fields {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil, fmt.Errorf("invalid config %q: field %q must not be null", path, name)
+		}
+	}
 	var extra json.RawMessage
 	switch err := dec.Decode(&extra); err {
 	case io.EOF:
@@ -515,8 +530,14 @@ func validateConfig(cfg *Config) error {
 	if cfg.ResponseHeaderTimeoutSec < 1 {
 		return fmt.Errorf("responseHeaderTimeoutSec must be >= 1, got %d", cfg.ResponseHeaderTimeoutSec)
 	}
+	if int64(cfg.ResponseHeaderTimeoutSec) > maxTimeoutSeconds {
+		return fmt.Errorf("responseHeaderTimeoutSec must be <= %d, got %d", maxTimeoutSeconds, cfg.ResponseHeaderTimeoutSec)
+	}
 	if cfg.NonStreamResponseHeaderTimeoutSec < 0 {
 		return fmt.Errorf("nonStreamResponseHeaderTimeoutSec must be >= 0 (0 = unlimited), got %d", cfg.NonStreamResponseHeaderTimeoutSec)
+	}
+	if int64(cfg.NonStreamResponseHeaderTimeoutSec) > maxTimeoutSeconds {
+		return fmt.Errorf("nonStreamResponseHeaderTimeoutSec must be <= %d, got %d", maxTimeoutSeconds, cfg.NonStreamResponseHeaderTimeoutSec)
 	}
 	if cfg.Max5xxRetries < -1 {
 		return fmt.Errorf("max5xxRetries must be >= -1 (-1 = unlimited), got %d", cfg.Max5xxRetries)
@@ -524,8 +545,14 @@ func validateConfig(cfg *Config) error {
 	if cfg.PassthroughResponseHeaderTimeoutSec < 0 {
 		return fmt.Errorf("passthroughResponseHeaderTimeoutSec must be >= 0 (0 = fallback to responseHeaderTimeoutSec), got %d", cfg.PassthroughResponseHeaderTimeoutSec)
 	}
+	if int64(cfg.PassthroughResponseHeaderTimeoutSec) > maxTimeoutSeconds {
+		return fmt.Errorf("passthroughResponseHeaderTimeoutSec must be <= %d, got %d", maxTimeoutSeconds, cfg.PassthroughResponseHeaderTimeoutSec)
+	}
 	if cfg.ResponseBodyIdleTimeoutSec < 0 {
 		return fmt.Errorf("responseBodyIdleTimeoutSec must be >= 0 (0 = disabled), got %d", cfg.ResponseBodyIdleTimeoutSec)
+	}
+	if int64(cfg.ResponseBodyIdleTimeoutSec) > maxTimeoutSeconds {
+		return fmt.Errorf("responseBodyIdleTimeoutSec must be <= %d, got %d", maxTimeoutSeconds, cfg.ResponseBodyIdleTimeoutSec)
 	}
 	// 空 pattern 会让 matchesAny 的 strings.Contains(haystack, "") 恒为真：
 	// 例如 quotaExhaustedPatterns 里一个 "" 就把所有 429 判成配额耗尽、直接停掉重试。
@@ -585,24 +612,89 @@ func validateConfig(cfg *Config) error {
 	return nil
 }
 
-// validBareHostname 判定 host 是否为不带 scheme / 路径的裸主机名；
+// validBareHostname 判定 host 是否为不带 scheme / 路径 / userinfo 的裸主机名；
 // allowedUpstreamHosts 与 requestRules.match.upstreamHost 共用同一口径。
 func validBareHostname(h string) bool {
 	t := strings.TrimSpace(h)
-	return t != "" && !strings.Contains(t, "://") && !strings.Contains(t, "/")
+	if t == "" || strings.ContainsAny(t, "/?#@,\\") || strings.ContainsAny(t, " \t\r\n") {
+		return false
+	}
+
+	// 带方括号的 IPv6，可附加 :port。
+	if strings.HasPrefix(t, "[") {
+		end := strings.IndexByte(t, ']')
+		if end < 0 {
+			return false
+		}
+		ip := t[1:end]
+		if zone := strings.IndexByte(ip, '%'); zone >= 0 {
+			if zone == len(ip)-1 {
+				return false
+			}
+			ip = ip[:zone]
+		}
+		if !strings.Contains(ip, ":") || net.ParseIP(ip) == nil {
+			return false
+		}
+		rest := t[end+1:]
+		return rest == "" || (strings.HasPrefix(rest, ":") && validPort(rest[1:]))
+	}
+
+	// 裸 IPv6 不带方括号，不能再用 host:port 解析。
+	if strings.Count(t, ":") > 1 {
+		return net.ParseIP(t) != nil
+	}
+	if host, port, err := net.SplitHostPort(t); err == nil {
+		return validPort(port) && validDNSHostname(host)
+	}
+	return validDNSHostname(t)
+}
+
+func validPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func validDNSHostname(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+				(r >= '0' && r <= '9') || r == '-' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+				continue
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // forbiddenRuleHeaders 是规则不得注入的请求头：前三个由 net/http 按 body 自动计算，
 // 注入会与真实 body 长度冲突；Accept-Encoding 在重试路径会被网关删除（网关要拿明文做
 // 分类），注入了也不生效；其余是逐跳头，代理不得转发。
 var forbiddenRuleHeaders = map[string]bool{
-	"Host":              true,
-	"Content-Length":    true,
-	"Transfer-Encoding": true,
-	"Connection":        true,
-	"Proxy-Connection":  true,
-	"Expect":            true,
-	"Accept-Encoding":   true,
+	"Host":                true,
+	"Content-Length":      true,
+	"Transfer-Encoding":   true,
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Upgrade":             true,
+	"Proxy-Connection":    true,
+	"Expect":              true,
+	"Accept-Encoding":     true,
 }
 
 // validRuleName 限制规则名只能由字母数字与 . _ - 组成：规则名会进 key=value 日志，
@@ -635,6 +727,17 @@ func validHeaderName(s string) bool {
 		default:
 			return false
 		}
+	}
+	return true
+}
+
+func validHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == '\t' || (b >= 0x20 && b != 0x7f) {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -690,9 +793,9 @@ func validateRequestRules(rules []RequestRule) error {
 			if !validHeaderName(name) {
 				return fmt.Errorf("%s.setHeaders has an invalid header name %q", prefix, name)
 			}
-			if strings.ContainsAny(value, "\r\n") {
-				// CR/LF 会让 net/http 拒绝写请求（502），也可能是头注入尝试。
-				return fmt.Errorf("%s.setHeaders[%q] must not contain CR/LF", prefix, name)
+			if !validHeaderValue(value) {
+				// 除 CR/LF 外的控制字符也会被 net/http 在发送时拒绝，导致命中请求全部 502。
+				return fmt.Errorf("%s.setHeaders[%q] contains an invalid control character", prefix, name)
 			}
 			canonical := http.CanonicalHeaderKey(name)
 			if seenHeaders[canonical] {
@@ -855,6 +958,9 @@ func handle(w http.ResponseWriter, r *http.Request, cfg *Config, logger *Logger,
 		return
 	}
 	if isRetryPath(u.Path) {
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
 		handleChat(w, r, u, cfg, logger, clients)
 	} else {
 		handlePassthrough(w, r, u, cfg, logger, clients.passthrough)
@@ -1149,6 +1255,29 @@ func handlePassthrough(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *
 	streamResponse(ctx, w, resp, logger, reqID)
 }
 
+// redactedURLString 移除 userinfo 与 query，避免 URL 中的密码 / API Key 进入日志和错误响应。
+func redactedURLString(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[invalid upstream URL]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+func sanitizedUpstreamError(err error) error {
+	if urlErr, ok := err.(*url.Error); ok {
+		clone := *urlErr
+		clone.URL = redactedURLString(urlErr.URL)
+		return &clone
+	}
+	return err
+}
+
 // writeUpstreamFailure 透传 / 重试两条路径共用的上游失败出口：客户端已断（ctx 取消）
 // 不写任何响应、静默返回；否则记 Warn 并回 502。刻意不带 X-Should-Retry——网关已用尽
 // 重试预算仍然失败，SDK 自己的 max_retries 是最后的兜底。
@@ -1156,8 +1285,9 @@ func writeUpstreamFailure(w http.ResponseWriter, ctx context.Context, logger *Lo
 	if ctx.Err() != nil {
 		return // 客户端已断，不写任何响应
 	}
-	logger.Warn("req=%s upstream request failed: %v", reqID, err)
-	writeJSONError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
+	safeErr := sanitizedUpstreamError(err)
+	logger.Warn("req=%s upstream request failed: %v", reqID, safeErr)
+	writeJSONError(w, http.StatusBadGateway, "upstream request failed: "+safeErr.Error())
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,6 +1340,7 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 	// 混合失败，总尝试次数 = 1 + Max5xxRetries（-1 时无上限，直到客户端断开），
 	// 退避曲线也连续共用。
 	hardRetries := 0
+	logURL := redactedURLString(upstreamURL)
 
 	for {
 		attempt++
@@ -1256,7 +1387,7 @@ func forwardWithRetry(ctx context.Context, upstreamURL string, bodyBytes []byte,
 
 			class := classify(bodySnippet, resp.Header, cfg)
 			logger.Info("req=%s attempt=%d status=429 class=%v retry_after=%q upstream=%s",
-				reqID, attempt, class, resp.Header.Get("Retry-After"), upstreamURL)
+				reqID, attempt, class, resp.Header.Get("Retry-After"), logURL)
 
 			if class == ClassQuotaExhausted {
 				if truncated { // 命中截断上限：透传副本可能不再是合法 JSON
@@ -1566,8 +1697,15 @@ func parseRetryAfter(v string) time.Duration {
 	if v == "" {
 		return 0
 	}
-	if sec, err := strconv.Atoi(v); err == nil && sec >= 0 {
+	if sec, err := strconv.ParseInt(v, 10, 64); err == nil && sec >= 0 {
+		const maxDuration = time.Duration(1<<63 - 1)
+		if sec > int64(maxDuration/time.Second) {
+			return maxDuration
+		}
 		return time.Duration(sec) * time.Second
+	} else if numErr, ok := err.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange && !strings.HasPrefix(v, "-") {
+		// 超出 int64 的正数秒数同样饱和，避免超大 Retry-After 被当成无效值。
+		return time.Duration(1<<63 - 1)
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		d := time.Until(t)

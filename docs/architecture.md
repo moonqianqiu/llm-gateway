@@ -17,16 +17,16 @@
 
 网关用裸 `http.Server` + `http.HandlerFunc`（**禁止 `http.ServeMux`**，它的路径清理会合并 `//` 并 301）。优先取 `r.RequestURI` 保留原始路径，HTTP/2 下 `EscapedPath()` 作为防御性回退。
 
-路径必须以 `/https://`（或显式开启后 `/http://`）开头；剥掉首个 `/` 得到上游 URL，再校验 scheme、host 白名单。白名单比较两侧都做归一化（去端口、方括号、尾点、大小写），所以 `api.example.com:443`、`[::1]`、`API.Example.COM.` 都能匹配。
+路径必须以 `/https://`（或显式开启后 `/http://`）开头；剥掉首个 `/` 得到上游 URL，再校验 scheme、host 白名单。白名单比较两侧都做归一化（去端口、方括号、尾点、大小写），所以 `api.example.com:443`、`[::1]`、`API.Example.COM.` 都能匹配。写入日志和 502 错误响应的上游 URL 会移除 userinfo 与 query，避免密码或 Query 中的 API Key 泄露。
 
 ## 两阶段处理
 
 | 路径 | 阶段一 | 阶段二 |
 | :--- | :--- | :--- |
-| 以 `/chat/completions`、`/responses`、`/messages` 结尾（尾部斜杠忽略，转发路径不变） | 请求体读入内存 → 429 / 5xx / 网络错误重试循环 | 流式透传 |
+| 以 `/chat/completions`、`/responses`、`/messages` 结尾（尾部斜杠忽略，转发路径不变） | 仅接受 POST；请求体读入内存 → 429 / 5xx / 网络错误重试循环 | 流式透传 |
 | 其他 | 直接流式转发 `r.Body`（不缓冲、不重试、不包装）；命中 `requestRules` 且需改请求体时先缓冲 | 流式透传 |
 
-重试路径请求体上限 `maxBodyBytes`（默认 16MB），超出返回 413。重试需要把请求体留在内存，**内存放大 ≈ 并发数 × (`maxBodyBytes` + 64KB)**；命中 `requestRules` 的 body 改写还会额外产生 `Unmarshal` + `Marshal` 副本，峰值约为原 body 的 2–3 倍。透传路径显式设置 `req.ContentLength = r.ContentLength`，避免请求体退化成 chunked。
+重试路径请求体上限 `maxBodyBytes`（默认 16MB），超出返回 413。非 POST 请求命中重试路径时返回 405 与 `Allow: POST`，不会静默改写方法。重试需要把请求体留在内存，**内存放大 ≈ 并发数 × (`maxBodyBytes` + 64KB)**；命中 `requestRules` 的 body 改写还会额外产生 `Unmarshal` + `Marshal` 副本，峰值约为原 body 的 2–3 倍。透传路径显式设置 `req.ContentLength = r.ContentLength`，避免请求体退化成 chunked。
 
 **请求改写例外**：透传路径默认零缓冲；只有命中 `requestRules` 且规则要改请求体时才缓冲（上限同样为 `maxBodyBytes`，超限则放弃注入、原样转发并打 Warn）。只注入请求头的规则不缓冲。
 
@@ -128,6 +128,6 @@ Te, Trailer, Transfer-Encoding, Upgrade, Proxy-Connection
 4. 透传路径只有「命中且要改 body」才缓冲（上限 `maxBodyBytes`）；超限或 body 不是 JSON 对象时放弃注入、原样转发并打 Warn。只注入请求头的规则不缓冲。
 5. header 注入不会被逐跳头清理吞掉：重试路径先对客户端头做 `delHopByHop`（清掉 `Connection` 里的 token），再注入规则头；透传路径在 `prepareUpstreamHeader` 之后注入。
 
-安全边界：规则只作用于**已通过白名单校验**的上游请求；不能注入 `Host` / `Content-Length` / `Transfer-Encoding` / `Connection` / `Proxy-Connection` / `Expect` / `Accept-Encoding`（启动校验拒绝）。规则配置不接触 API Key。
+安全边界：规则只作用于**已通过白名单校验**的上游请求；不能注入 `Host` / `Content-Length` / `Transfer-Encoding` / `Connection` / `Keep-Alive` / `Proxy-Authenticate` / `Proxy-Authorization` / `TE` / `Trailer` / `Upgrade` / `Proxy-Connection` / `Expect` / `Accept-Encoding`（启动校验拒绝）。请求头值含 CR/LF、NUL、DEL 或其他控制字符时也会在启动时被拒绝。规则配置不接触 API Key。
 
 规则字段与匹配语法见 [配置参考](configuration.md#requestrules-字段)。

@@ -26,6 +26,7 @@
 | 场景 | 状态码 |
 | :--- | :--- |
 | 缺少上游 URL 前缀 / 解析失败 / scheme 非法 / 读请求体失败 | 400 |
+| 非 POST 请求命中 chat / responses / messages 重试路径 | 405（带 `Allow: POST`） |
 | `http://` 上游且 `allowHttp: false` → `http upstream not allowed; set allowHttp: true to enable` | 400 |
 | host 不在白名单 | 403 |
 | 控制 API 缺少 `X-Control: 1` | 403 |
@@ -42,7 +43,7 @@
 
 `[INFO]` / `[WARN]` 级别输出：
 
-- `req`（8 位 hex）、`attempt`、`upstream`、`status`；
+- `req`（8 位 hex）、`attempt`、`upstream`（已移除 userinfo 与 query）、`status`；
 - `class`、`retry_after`、`retry_used`（分母为配置的预算；`-1` 显示 `unlimited`）、`sleep_ms`；
 - `final`：`ok` / `passthrough` / `5xx_retry` / `5xx_intercept` / `5xx_wrapped` / `502`。
 
@@ -54,7 +55,7 @@
 
 ### 重试范围
 
-- 重试路径只认三个后缀：`/chat/completions`、`/responses`、`/messages`（尾部斜杠忽略）。其余端点（`/embeddings`、`/messages/count_tokens` 等）走透传：不重试、不包装。重试路径固定 `POST`。
+- 重试路径只认三个后缀：`/chat/completions`、`/responses`、`/messages`（尾部斜杠忽略）。其余端点（`/embeddings`、`/messages/count_tokens` 等）走透传：不重试、不包装。重试路径只接受 POST；其他方法返回 405，不会静默改写方法。
 - 3xx 只保留状态码，`Location` / `Content-Location` 会被摘掉：防止客户端 SDK 自动跟随重定向、绕过网关白名单与重试。需要跟随重定向的调用方请自行处理。
 - WebSocket / `Upgrade` 不透传：`Upgrade` 是逐跳头，请求侧和响应侧都会被删除，所以 `ws://` / `wss://` 经网关走不通。需要长连接推送的端点请直连上游。
 - 429 配额耗尽透传与 5xx 非 HTML 透传的响应体都固定截断到前 64KB（`max429BodyBytes`），**非字节级透传**：`Content-Length` 按截断后长度重写，截断的 JSON/gzip 副本可能无法被客户端解析。超长错误体极罕见，命中截断时网关会打 Warn 日志。
@@ -81,7 +82,7 @@
 - 空 `allowedUpstreamHosts` 默认允许任意上游：回环监听下本机网页可借网关盲打内网。共享机器请务必配置白名单。
 - 请求改写只做**顶层键覆盖**，不支持嵌套路径（`a.b.c`）或数组下标；命中后请求体会按 `json.Marshal` 重排键序并压缩空白——JSON 语义不变，但仅影响命中规则的请求。
 - 透传路径命中且需改 body 时，缓冲上限为 `maxBodyBytes`：超限或 body 不是 JSON 对象时**放弃注入、原样转发并打 Warn**。规则不会让请求失败，但此时注入不生效，需看日志确认。
-- 规则按解码后的上游路径 `u.Path` 匹配。重试路径的 `match.method` 比较客户端方法，而重试循环实际固定以 `POST` 转发；对 chat / responses / messages 写 `POST` 即可。
+- 规则按解码后的上游路径 `u.Path` 匹配。重试路径只接受 POST，`match.method` 可精确匹配 `POST`；其他方法会在转发前返回 405。
 
 ### 控制台与日志
 

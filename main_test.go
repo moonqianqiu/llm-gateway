@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,6 +118,29 @@ func TestNormalizeHost(t *testing.T) {
 	for in, want := range cases {
 		if got := normalizeHost(in); got != want {
 			t.Errorf("normalizeHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestValidBareHostname(t *testing.T) {
+	valid := []string{
+		"api.example.com", "API.Example.com.", "localhost", "127.0.0.1",
+		"api.example.com:443", "[::1]", "[::1]:443", "::1", " host.local ", "例子.测试",
+	}
+	for _, h := range valid {
+		if !validBareHostname(h) {
+			t.Errorf("validBareHostname(%q) = false", h)
+		}
+	}
+	invalid := []string{
+		"", "https://api.example.com", "api.example.com/v1", "user:pass@api.example.com",
+		"api.example.com?x=1", "api.example.com#frag", "api.example.com,evil.com",
+		"api..example.com", "-api.example.com", "api-.example.com", "api.example.com:",
+		"api.example.com:bad", "api.example.com:65536", "[::1", "[not-ip]",
+	}
+	for _, h := range invalid {
+		if validBareHostname(h) {
+			t.Errorf("validBareHostname(%q) = true", h)
 		}
 	}
 }
@@ -369,6 +393,12 @@ func TestParseRetryAfter(t *testing.T) {
 	if got := parseRetryAfter("not-a-date"); got != 0 {
 		t.Errorf("garbage: got %v", got)
 	}
+	if got := parseRetryAfter("9223372037"); got != time.Duration(1<<63-1) {
+		t.Errorf("overflowing seconds must saturate, got %v", got)
+	}
+	if got := parseRetryAfter("999999999999999999999999"); got != time.Duration(1<<63-1) {
+		t.Errorf("out-of-range seconds must saturate, got %v", got)
+	}
 	future := time.Now().Add(90 * time.Minute).UTC().Format(http.TimeFormat)
 	if got := parseRetryAfter(future); got <= 0 || got > 91*time.Minute {
 		t.Errorf("http-date: got %v", got)
@@ -390,6 +420,9 @@ func TestCapRetryAfter(t *testing.T) {
 	// max(delaysMs)=10000ms × capRatio 4 = 40s 封顶
 	if got := capRetryAfter("90", ramp, 4); got != 40*time.Second {
 		t.Errorf("capped: got %v", got)
+	}
+	if got := capRetryAfter("9223372037", ramp, 4); got != 40*time.Second {
+		t.Errorf("overflowing Retry-After must still be capped, got %v", got)
 	}
 	// 极端 capRatio 使 capDelay 整型溢出为负 → 不封顶，保住 Retry-After 下限语义
 	if got := capRetryAfter("90", ramp, math.MaxInt64); got != 90*time.Second {
@@ -806,10 +839,17 @@ func TestValidateConfigRejects(t *testing.T) {
 		{"delay over max", func(c *Config) { c.NormalRamp.DelaysMs = []int{maxRampDelayMs + 1} }},
 		{"jitter > 1", func(c *Config) { c.AmbiguousRamp.JitterRatio = 1.5 }},
 		{"responseHeaderTimeoutSec=0", func(c *Config) { c.ResponseHeaderTimeoutSec = 0 }},
+		{"responseHeaderTimeoutSec overflow", func(c *Config) { c.ResponseHeaderTimeoutSec = int(^uint(0) >> 1) }},
+		{"nonStreamResponseHeaderTimeoutSec overflow", func(c *Config) { c.NonStreamResponseHeaderTimeoutSec = int(^uint(0) >> 1) }},
+		{"passthroughResponseHeaderTimeoutSec overflow", func(c *Config) { c.PassthroughResponseHeaderTimeoutSec = int(^uint(0) >> 1) }},
+		{"responseBodyIdleTimeoutSec overflow", func(c *Config) { c.ResponseBodyIdleTimeoutSec = int(^uint(0) >> 1) }},
 		{"max5xxRetries=-2", func(c *Config) { c.Max5xxRetries = -2 }},
 		{"nonStreamResponseHeaderTimeoutSec=-1", func(c *Config) { c.NonStreamResponseHeaderTimeoutSec = -1 }},
 		{"whitelist with scheme", func(c *Config) { c.AllowedUpstreamHosts = []string{"https://api.example.com"} }},
 		{"whitelist with path", func(c *Config) { c.AllowedUpstreamHosts = []string{"api.example.com/v1"} }},
+		{"whitelist with userinfo", func(c *Config) { c.AllowedUpstreamHosts = []string{"user:pass@api.example.com"} }},
+		{"whitelist with query", func(c *Config) { c.AllowedUpstreamHosts = []string{"api.example.com?x=1"} }},
+		{"whitelist with comma", func(c *Config) { c.AllowedUpstreamHosts = []string{"api.example.com,evil.com"} }},
 		{"whitelist empty entry", func(c *Config) { c.AllowedUpstreamHosts = []string{"", "api.example.com"} }},
 		{"unknown logLevel", func(c *Config) { c.LogLevel = "inof" }},
 		{"logFile with logMaxLines=0", func(c *Config) { c.LogFile = "x.log"; c.LogMaxLines = 0 }},
@@ -945,6 +985,8 @@ func TestLoadConfig_RejectsTrailingDataAndNonObject(t *testing.T) {
 		"trailing garbage": `{"listen":"127.0.0.1:19999"} trailing`,
 		"second object":    `{"listen":"127.0.0.1:19999"}{"listen":"127.0.0.1:19998"}`,
 		"null":             `null`,
+		"null field":       `{"max5xxRetries":null}`,
+		"null object":      `{"normalRamp":null}`,
 		"array":            `[]`,
 		"empty":            ``,
 	}
@@ -961,6 +1003,17 @@ func TestLoadConfig_RejectsTrailingDataAndNonObject(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_AllowsNullRuleBodyValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	content := `{"requestRules":[{"name":"nullable","match":{"path":"/v1/images"},"setBody":{"x":null}}]}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err != nil {
+		t.Fatalf("null setBody value must remain valid JSON rule content: %v", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 请求改写规则
 // ---------------------------------------------------------------------------
@@ -970,6 +1023,19 @@ func ruleConfig(rules ...RequestRule) *Config {
 	cfg := testConfig()
 	cfg.RequestRules = rules
 	return cfg
+}
+
+func TestValidHeaderValue(t *testing.T) {
+	for _, value := range []string{"", "plain text", "tab\tvalue", "obs\x80text"} {
+		if !validHeaderValue(value) {
+			t.Errorf("validHeaderValue(%q) = false", value)
+		}
+	}
+	for _, value := range []string{"a\x00b", "a\x1fb", "a\x7fb", "a\rb", "a\nb"} {
+		if validHeaderValue(value) {
+			t.Errorf("validHeaderValue(%q) = true", value)
+		}
+	}
 }
 
 func TestValidateRequestRulesAccepts(t *testing.T) {
@@ -1019,6 +1085,12 @@ func TestValidateRequestRulesRejects(t *testing.T) {
 		{"accept-encoding header", func(r *RequestRule) { r.SetHeaders = map[string]string{"Accept-Encoding": "identity"} }},
 		{"invalid header name", func(r *RequestRule) { r.SetHeaders = map[string]string{"Bad Header": "x"} }},
 		{"header value CRLF", func(r *RequestRule) { r.SetHeaders = map[string]string{"X-Test": "a\r\nInjected: 1"} }},
+		{"header value NUL", func(r *RequestRule) { r.SetHeaders = map[string]string{"X-Test": "a\x00b"} }},
+		{"header value DEL", func(r *RequestRule) { r.SetHeaders = map[string]string{"X-Test": "a\x7fb"} }},
+		{"keep-alive header", func(r *RequestRule) { r.SetHeaders = map[string]string{"Keep-Alive": "timeout=5"} }},
+		{"proxy-authorization header", func(r *RequestRule) { r.SetHeaders = map[string]string{"Proxy-Authorization": "Bearer x"} }},
+		{"trailer header", func(r *RequestRule) { r.SetHeaders = map[string]string{"Trailer": "X-Trailer"} }},
+		{"upgrade header", func(r *RequestRule) { r.SetHeaders = map[string]string{"Upgrade": "websocket"} }},
 		{"duplicate header case", func(r *RequestRule) { r.SetHeaders = map[string]string{"X-Test": "1", "x-test": "2"} }},
 	}
 	for _, c := range cases {
@@ -2258,7 +2330,9 @@ func TestE2E_RewriteLaterRuleWins(t *testing.T) {
 }
 
 func TestE2E_ErrorCodes(t *testing.T) {
+	var upstreamCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -2276,6 +2350,26 @@ func TestE2E_ErrorCodes(t *testing.T) {
 		}
 		if ct := resp.Header.Get("Content-Type"); ct != "application/json; charset=utf-8" {
 			t.Errorf("Content-Type = %q", ct)
+		}
+	})
+
+	t.Run("405 retry path non-POST", func(t *testing.T) {
+		gw := startGateway(t, testConfig())
+		defer gw.Close()
+		before := upstreamCalls.Load()
+		resp, err := http.Get(gatewayTarget(gw, upstream, "/v1/chat/completions"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("status = %d, want 405", resp.StatusCode)
+		}
+		if allow := resp.Header.Get("Allow"); allow != http.MethodPost {
+			t.Errorf("Allow = %q, want POST", allow)
+		}
+		if got := upstreamCalls.Load(); got != before {
+			t.Errorf("upstream called %d times, want %d", got, before)
 		}
 	})
 
@@ -2468,6 +2562,54 @@ func TestLoggerRingBuffer(t *testing.T) {
 	}
 	if b, err := json.Marshal(l.tail(0)); err != nil || string(b) != "[]" {
 		t.Errorf("tail(0) JSON = %s, %v; want []", b, err)
+	}
+}
+
+func TestRedactedURLString(t *testing.T) {
+	raw := "https://user:pass@example.com/v1/chat/completions?api_key=secret#frag"
+	if got, want := redactedURLString(raw), "https://example.com/v1/chat/completions"; got != want {
+		t.Errorf("redactedURLString = %q, want %q", got, want)
+	}
+}
+
+func TestUpstreamFailureRedactsURL(t *testing.T) {
+	var logs bytes.Buffer
+	logger := &Logger{level: LevelDebug, out: log.New(&logs, "", 0)}
+	w := httptest.NewRecorder()
+	err := &url.Error{Op: "Post", URL: "https://user:pass@example.com/v1/chat?api_key=secret", Err: errors.New("boom")}
+	writeUpstreamFailure(w, context.Background(), logger, "req-redact", err)
+	if strings.Contains(logs.String(), "secret") || strings.Contains(logs.String(), "user:pass") {
+		t.Errorf("logs leaked URL credentials: %s", logs.String())
+	}
+	if strings.Contains(w.Body.String(), "secret") || strings.Contains(w.Body.String(), "user:pass") {
+		t.Errorf("response leaked URL credentials: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "https://example.com/v1/chat") {
+		t.Errorf("sanitized URL missing useful context: %s", w.Body.String())
+	}
+}
+
+func TestRetryLogsRedactURL(t *testing.T) {
+	const secret = "sk-query-secret"
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":"credit_balance_exhausted"}}`)
+	}))
+	defer up.Close()
+	logger := &Logger{level: LevelInfo, out: log.New(io.Discard, "", 0)}
+	resp, err := forwardWithRetry(context.Background(), up.URL+"/v1/chat/completions?api_key="+secret,
+		[]byte(`{}`), http.Header{}, testConfig(), logger, "req-redact", newHTTPClient(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	logs := strings.Join(logger.tail(10), "\n")
+	if strings.Contains(logs, secret) {
+		t.Errorf("retry logs leaked query secret: %s", logs)
+	}
+	if !strings.Contains(logs, "/v1/chat/completions") {
+		t.Errorf("retry logs lost upstream path: %s", logs)
 	}
 }
 
