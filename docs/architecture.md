@@ -23,10 +23,12 @@
 
 | 路径 | 阶段一 | 阶段二 |
 | :--- | :--- | :--- |
-| 以 `/chat/completions`、`/responses`、`/messages` 结尾（尾部斜杠忽略，转发路径不变） | 仅接受 POST；请求体读入内存 → 429 / 5xx / 网络错误重试循环 | 流式透传 |
+| 以 `/chat/completions`、`/responses`、`/messages`、`:generateContent`、`:streamGenerateContent` 结尾（尾部斜杠忽略，转发路径不变） | 仅接受 POST；请求体读入内存 → 429 / 5xx / 网络错误重试循环 | 流式透传 |
 | 其他 | 直接流式转发 `r.Body`（不缓冲、不重试、不包装）；命中 `requestRules` 且需改请求体时先缓冲 | 流式透传 |
 
 重试路径请求体上限 `maxBodyBytes`（默认 16MB），超出返回 413。非 POST 请求命中重试路径时返回 405 与 `Allow: POST`，不会静默改写方法。重试需要把请求体留在内存，**内存放大 ≈ 并发数 × (`maxBodyBytes` + 64KB)**；命中 `requestRules` 的 body 改写还会额外产生 `Unmarshal` + `Marshal` 副本，峰值约为原 body 的 2–3 倍。透传路径显式设置 `req.ContentLength = r.ContentLength`，避免请求体退化成 chunked。
+
+流式判定（`wantsStream`）：OpenAI / Anthropic 看请求体的 `"stream": true`；Gemini / Vertex 看 query 的 `alt=sse`（`alt=SSE` 大小写不敏感）。不带 `alt=sse` 的 `:streamGenerateContent` 会拿到 JSON 数组响应，按非流式处理、使用更长的超时。
 
 **请求改写例外**：透传路径默认零缓冲；只有命中 `requestRules` 且规则要改请求体时才缓冲（上限同样为 `maxBodyBytes`，超限则放弃注入、原样转发并打 Warn）。只注入请求头的规则不缓冲。
 

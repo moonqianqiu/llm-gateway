@@ -207,6 +207,9 @@ func TestIsRetryPath(t *testing.T) {
 	for _, p := range []string{
 		"/v1/chat/completions", "/chat/completions", "/v1/responses", "/v1/messages",
 		"/v1/chat/completions/", "/api/v1/responses/",
+		"/v1beta/models/gemini-2.5-pro:generateContent",
+		"/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+		"/v1beta/models/gemini-2.5-pro:generateContent/",
 	} {
 		if !isRetryPath(p) {
 			t.Errorf("isRetryPath(%q) = false, want true", p)
@@ -214,6 +217,9 @@ func TestIsRetryPath(t *testing.T) {
 	}
 	for _, p := range []string{
 		"/v1/models", "/v1/embeddings", "/v1/completions", "/v1/messages/count_tokens", "/responses/resp_123", "/", "",
+		"/v1beta/models/gemini-2.5-pro", "/v1beta/models/gemini-2.5-pro:countTokens",
+		"/v1beta/models/text-embedding-004:embedContent", "/v1beta/models/g:batchGenerateContent",
+		"/v1beta/models/g:generateContentExtra",
 	} {
 		if isRetryPath(p) {
 			t.Errorf("isRetryPath(%q) = true, want false", p)
@@ -232,6 +238,37 @@ func TestIsStreamRequest(t *testing.T) {
 	for _, b := range no {
 		if isStreamRequest([]byte(b)) {
 			t.Errorf("isStreamRequest(%s) = true, want false", b)
+		}
+	}
+}
+
+func TestWantsStream(t *testing.T) {
+	mustURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u
+	}
+	yes := []struct{ body, raw string }{
+		{`{"stream":true}`, "https://api.openai.com/v1/chat/completions"},
+		{`{"contents":[]}`, "https://generativelanguage.googleapis.com/v1beta/models/g:streamGenerateContent?alt=sse"},
+		{`{}`, "https://generativelanguage.googleapis.com/v1beta/models/g:streamGenerateContent?alt=SSE"},
+	}
+	for _, c := range yes {
+		if !wantsStream([]byte(c.body), mustURL(c.raw)) {
+			t.Errorf("wantsStream(%s, %s) = false, want true", c.body, c.raw)
+		}
+	}
+	no := []struct{ body, raw string }{
+		{`{"stream":false}`, "https://api.openai.com/v1/chat/completions"},
+		{`{"contents":[]}`, "https://generativelanguage.googleapis.com/v1beta/models/g:generateContent"},
+		{`{"contents":[]}`, "https://generativelanguage.googleapis.com/v1beta/models/g:streamGenerateContent"},
+		{`{}`, "https://generativelanguage.googleapis.com/v1beta/models/g:streamGenerateContent?alt=media"},
+	}
+	for _, c := range no {
+		if wantsStream([]byte(c.body), mustURL(c.raw)) {
+			t.Errorf("wantsStream(%s, %s) = true, want false", c.body, c.raw)
 		}
 	}
 }
@@ -1578,6 +1615,82 @@ func TestE2E_RetryPathsCovered(t *testing.T) {
 				t.Errorf("upstream path = %q, want %q", gotPath, path)
 			}
 		})
+	}
+}
+
+// TestE2E_GeminiRetryPathsCovered：Gemini / Vertex 的 :generateContent 与
+// :streamGenerateContent 也走重试循环（429 → 重试 → 200），且路径原样转发。
+func TestE2E_GeminiRetryPathsCovered(t *testing.T) {
+	for _, path := range []string{
+		"/v1beta/models/gemini-2.5-pro:generateContent",
+		"/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+	} {
+		t.Run(path, func(t *testing.T) {
+			var calls int32
+			var mu sync.Mutex
+			var seenPath string
+			status, _, body := e2ePost(t, testConfig(), failThenSSE(&calls, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				seenPath = r.URL.Path
+				mu.Unlock()
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"code":429,"message":"Resource exhausted","status":"RESOURCE_EXHAUSTED"}}`))
+			}, 1), path, `{"contents":[{"parts":[{"text":"hi"}]}]}`)
+
+			if status != http.StatusOK || string(body) != "data: ok\n\n" {
+				t.Fatalf("status = %d, body = %q", status, body)
+			}
+			if got := atomic.LoadInt32(&calls); got != 2 {
+				t.Errorf("upstream calls = %d, want 2 (one 429 retry then success)", got)
+			}
+			mu.Lock()
+			gotPath := seenPath
+			mu.Unlock()
+			if gotPath != path {
+				t.Errorf("upstream path = %q, want %q", gotPath, path)
+			}
+		})
+	}
+}
+
+// TestE2E_GeminiAltSSEUsesStreamTimeout：Gemini 的流式标志是 query 的 alt=sse，
+// 不是 body 的 "stream": true。带 alt=sse 必须选流式 client（短头超时），
+// 不带则按非流式拿长超时。上游统一 300ms 才出响应头来区分两条路径。
+func TestE2E_GeminiAltSSEUsesStreamTimeout(t *testing.T) {
+	slow := func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"candidates":[]}`))
+	}
+	cfg := testConfig()
+	cfg.Max5xxRetries = 0 // 只验证超时选择；超时属网络错误，会被重试带偏
+	gw := startGatewayWith(t, cfg, newUpstreamClients(50*time.Millisecond, 3*time.Second))
+	defer gw.Close()
+	up := httptest.NewServer(http.HandlerFunc(slow))
+	defer up.Close()
+
+	post := func(path string) (*http.Response, []byte) {
+		req, err := http.NewRequest(http.MethodPost, gatewayTarget(gw, up, path), strings.NewReader(`{"contents":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got, _ := io.ReadAll(resp.Body)
+		return resp, got
+	}
+
+	resp, body := post("/v1beta/models/g:streamGenerateContent?alt=sse")
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("alt=sse: status = %d, body = %q, want 502 (stream 50ms timeout)", resp.StatusCode, body)
+	}
+	resp, body = post("/v1beta/models/g:streamGenerateContent")
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("no alt=sse: status = %d, body = %q, want 200 (non-stream 3s timeout)", resp.StatusCode, body)
 	}
 }
 

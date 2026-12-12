@@ -55,7 +55,8 @@
 
 ### 重试范围
 
-- 重试路径只认三个后缀：`/chat/completions`、`/responses`、`/messages`（尾部斜杠忽略）。其余端点（`/embeddings`、`/messages/count_tokens` 等）走透传：不重试、不包装。重试路径只接受 POST；其他方法返回 405，不会静默改写方法。
+- 重试路径只认这些后缀：`/chat/completions`、`/responses`、`/messages`、`:generateContent`、`:streamGenerateContent`（尾部斜杠忽略）。Gemini / Vertex 原生端点按路径末尾的方法名匹配，`?alt=sse` 决定选流式还是非流式超时。其余端点（`/embeddings`、`/messages/count_tokens`、`:countTokens`、`:embedContent` 等）走透传：不重试、不包装。重试路径只接受 POST；其他方法返回 405，不会静默改写方法。
+- Gemini 的 429（`RESOURCE_EXHAUSTED` / `quota exceeded` / `resource exhausted`）没有专用 pattern，按未分类 429 无限重试；日配额真正耗尽时会一直重试到客户端 / SDK 超时。需要像 OpenAI `insufficient_quota` 那样直接透传，把对应字样加进 `quotaExhaustedPatterns`（注意会同时影响所有上游）。
 - 3xx 只保留状态码，`Location` / `Content-Location` 会被摘掉：防止客户端 SDK 自动跟随重定向、绕过网关白名单与重试。需要跟随重定向的调用方请自行处理。
 - WebSocket / `Upgrade` 不透传：`Upgrade` 是逐跳头，请求侧和响应侧都会被删除，所以 `ws://` / `wss://` 经网关走不通。需要长连接推送的端点请直连上游。
 - 429 配额耗尽透传与 5xx 非 HTML 透传的响应体都固定截断到前 64KB（`max429BodyBytes`），**非字节级透传**：`Content-Length` 按截断后长度重写，截断的 JSON/gzip 副本可能无法被客户端解析。超长错误体极罕见，命中截断时网关会打 Warn 日志。

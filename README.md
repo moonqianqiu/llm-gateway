@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/github/v/release/moonqianqiu/llm-retry-gateway?sort=semver&label=release)](https://github.com/moonqianqiu/llm-retry-gateway/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-本地单文件 Go HTTP 代理网关。把 OpenAI 兼容客户端的 base URL 指向网关，网关从请求路径里剥出真实上游地址并转发；对 `/chat/completions`（主）、`/responses`、`/messages` 的 HTTP 429 做无限自动重试，并按需处理 5xx / 网络错误；另可按 `requestRules` 改写命中请求的 JSON 请求体顶层字段与请求头；开启 `controlEnabled` 后提供一个只监听回环的 `/__control/` 本地控制台。
+本地单文件 Go HTTP 代理网关。把 OpenAI 兼容客户端的 base URL 指向网关，网关从请求路径里剥出真实上游地址并转发；对 `/chat/completions`（主）、`/responses`、`/messages`，以及 Gemini / Vertex 原生端点 `:generateContent`、`:streamGenerateContent` 的 HTTP 429 做无限自动重试，并按需处理 5xx / 网络错误；另可按 `requestRules` 改写命中请求的 JSON 请求体顶层字段与请求头；开启 `controlEnabled` 后提供一个只监听回环的 `/__control/` 本地控制台。
 
 ```text
 Agent 的 base_url = http://127.0.0.1:18888/https://api.openai.com/v1

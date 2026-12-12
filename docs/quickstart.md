@@ -74,6 +74,18 @@ const client = new OpenAI({
 
 > **已实测（2026-11-05）**：`openai-python 3.46.0`（自带 vendored `httpx2 2.16.0`，独立 `httpx 0.28.1` 结果一致）与 `openai-node 7.51.0` 均发送 `/https://api.openai.com/v1/chat/completions`——`//` 未合并、`:` 是字面 `0x3A` 而非 `%3A`。原因：两者都走原始字符串 / raw bytes 拼接（`BaseClient._prepare_url` 的 `raw_path` 拼接、`buildURL` 的 `new URL(baseURL + path)`），不使用 `urljoin` 或绝对路径解析。更换 Agent/SDK 后请复验，不要改用 `urllib.parse.urljoin` / `httpx.URL.join()` / `new URL(path, base)` 来拼测试 URL（它们会折叠 `//` 或丢弃前缀）。
 
+### Gemini 原生端点
+
+Gemini / Vertex 的原生 REST 端点也可以走网关，`x-goog-api-key` 头或 `?key=` 都原样转发（白名单要包含上游域名，例如 `generativelanguage.googleapis.com`；示例配置未预置，按需自己加）：
+
+```bash
+curl "http://127.0.0.1:18888/https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent" \
+  -H "x-goog-api-key: $GEMINI_API_KEY" -H "Content-Type: application/json" \
+  -d '{"contents":[{"parts":[{"text":"hi"}]}]}'
+```
+
+`:generateContent` 与 `:streamGenerateContent` 都走重试链路。流式请求记得加 `?alt=sse`（Gemini 的流式标志不在 body 里），网关据此选用流式超时。这两个端点按重试路径处理，请求体受 `maxBodyBytes`（默认 16MB）限制——内联大图 / 视频请求如果超过就会 413，需要调大该值。Gemini 的 OpenAI 兼容端点 `/v1beta/openai/chat/completions` 本来就命中 `/chat/completions` 后缀，直接按上面的 SDK 方式接即可。
+
 ## 下一步
 
 - 配置字段与规则：[配置参考](configuration.md)

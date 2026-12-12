@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### 新增
+
+- Gemini / Vertex 原生端点 `:generateContent`、`:streamGenerateContent` 接入重试链路：429 无限重试、5xx / 网络错误共用 `max5xxRetries` 预算、请求体缓冲重放，与 `/chat/completions` 等端点一致。
+- 流式判定支持 Gemini 的 `?alt=sse`（`alt=SSE` 大小写不敏感）：带 `alt=sse` 用流式响应头超时，否则按非流式处理。
+- 回归测试：Gemini 两个端点 429→200、`alt=sse` 超时选择、`isRetryPath` / `wantsStream` 边界。
+
 ## [0.4.2] - 2026-12-12
 
 整仓复审后的安全与健壮性修复：日志中的上游 URL 脱敏、退避与超时配置的整数溢出、规则请求头校验、重试路径的方法语义。

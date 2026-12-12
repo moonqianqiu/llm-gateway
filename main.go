@@ -1,8 +1,8 @@
 // llm-retry-gateway — 本地 LLM 429 重试代理网关（单文件、Go 标准库 only）。
 //
 // Agent 把 OpenAI 兼容 base URL 指向 http://127.0.0.1:18888/https://upstream.host/v1，
-// 网关剥离前缀后转发到真实上游；/chat/completions、/responses、/messages 三个端点
-// （/chat/completions 为主，后两个按需）的 429 无限重试，
+// 网关剥离前缀后转发到真实上游；/chat/completions、/responses、/messages，以及
+// Gemini / Vertex 的 :generateContent、:streamGenerateContent 的 429 无限重试，
 // 网关层 5xx（502/503/504 + Cloudflare 52x + Anthropic 529）与网络层错误共用 max5xxRetries 重试（-1 = 无限）。
 // 另可按 requestRules 改写命中请求的 JSON 请求体顶层字段与请求头。
 package main
@@ -65,8 +65,13 @@ const maxTimeoutSeconds = int64((1<<63 - 1) / int64(time.Second))
 const shutdownGrace = 5 * time.Second
 
 // retryPathSuffixes 列出走「缓冲请求体 → 429/5xx 重试 → HTML 包装」的端点：
-// OpenAI /chat/completions、/responses，Anthropic /messages。其余路径直接透传。
-var retryPathSuffixes = []string{"/chat/completions", "/responses", "/messages"}
+// OpenAI /chat/completions、/responses，Anthropic /messages，
+// Google Gemini / Vertex 的 :generateContent、:streamGenerateContent。
+// 其余路径直接透传（含 :countTokens、:embedContent）。
+var retryPathSuffixes = []string{
+	"/chat/completions", "/responses", "/messages",
+	":generateContent", ":streamGenerateContent",
+}
 
 // isRetryPath 按路径后缀判定；尾部斜杠忽略（/v1/chat/completions/ 也算），
 // 转发给上游的路径本身不变。
@@ -1034,12 +1039,20 @@ func isLoopbackHost(h string) bool {
 
 // isStreamRequest 按请求体的 "stream": true 判定——OpenAI（/chat/completions、/responses）
 // 与 Anthropic（/messages）字段名一致。解析失败 / 字段缺省按非流式处理（拿更长的超时，只会更安全）。
+// Gemini / Vertex 的流式标志不在这里：它用 query 的 alt=sse，由 wantsStream 一并判定。
 func isStreamRequest(body []byte) bool {
 	var v struct {
 		Stream bool `json:"stream"`
 	}
 	_ = json.Unmarshal(body, &v)
 	return v.Stream
+}
+
+// wantsStream 判定客户端是否要求流式：body 的 "stream": true（OpenAI / Anthropic），
+// 或 Gemini / Vertex 的 ?alt=sse。只有判定为流式才用较短的 responseHeaderTimeoutSec；
+// 其余（含不带 alt=sse 的 :streamGenerateContent，上游回 JSON 数组）按非流式拿更长超时。
+func wantsStream(body []byte, u *url.URL) bool {
+	return isStreamRequest(body) || strings.EqualFold(u.Query().Get("alt"), "sse")
 }
 
 // matchRules 返回按配置顺序命中的所有规则；host 经 normalizeHost 归一（大小写/端口/尾点），
@@ -1182,7 +1195,7 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 	}
 
 	client := clients.stream
-	if !isStreamRequest(bodyBytes) {
+	if !wantsStream(bodyBytes, u) {
 		client = clients.nonStream
 	}
 	resp, err := forwardWithRetry(ctx, u.String(), bodyBytes, header, cfg, logger, reqID, client)

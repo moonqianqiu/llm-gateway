@@ -14,7 +14,7 @@ go test ./... -v
 - 逐跳头展开、合成响应 `Content-Length` 覆盖、错误响应格式、配置校验与环境变量覆盖、未知键拒绝；
 - 请求改写规则：启动校验、host/path/method 匹配、顶层覆盖与 `json.RawMessage` 保精度、header 覆盖不追加、重试 / 透传两条路径、未命中逐字节不变、超限 / 非 JSON 原样转发、多规则后写覆盖；
 - 端到端：429 重试→200、配额耗尽透传与 >64KB 截断、网络错误重试→成功 / 预算耗尽 502 / 与 5xx 共用同一预算 / 预算为 0 时不重试 / 预算为 `-1` 时无限重试（5xx 与网络错误各一组，越过有限预算继续直到成功） / agent 断开不重试；
-- 非 chat 透传不重试且 `Content-Length` 不退化、`/responses`、`/messages` 与带尾部斜杠的 chat 路径同样走重试循环、流式 / 非流式各自的响应头超时；
+- 非 chat 透传不重试且 `Content-Length` 不退化、`/responses`、`/messages` 与带尾部斜杠的 chat 路径同样走重试循环、Gemini `:generateContent` / `:streamGenerateContent` 同样走重试循环、流式 / 非流式各自的响应头超时、Gemini `alt=sse` 选流式 client；
 - `x-should-retry: false` 只出现在网关判定重试无意义的最终响应上、`Expect` 头不透传、gzip 压缩的配额耗尽 429 不无限重试、gzip 压缩的 5xx HTML 照常包装为 JSON、524 及 52x 家族（520–526）与 502/503/504 同路（重试→成功 + HTML 包装）、400/403/413/421、`//` 前缀保留回归；
 - 本地控制台：未启用 404、缺 `X-Control` 403、页面 / 状态 / 日志尾部、优雅停止幂等、方法不允许、未知子路径、环形缓冲上限与 `tail` 解析。
 
