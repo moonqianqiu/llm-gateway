@@ -5,6 +5,26 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-12
+
+审计整仓后的修复与加固：一个退避溢出缺陷、优雅停止的退出码语义、连接池与空闲连接回收，外加文档补齐与回归用例。
+
+### 修复
+
+- **退避时长溢出会让重试变成热循环**：`delaysMs` 单项与 `retryAfterCapRatio` 补上上限（`600000` ms / `1000`），`jitterDuration` 内再夹取一次。此前填一个极大的 `delaysMs` 也能通过校验，`time.Duration` 乘法溢出成负延迟，`sleepWithContext` 把它当 0，429 / 5xx 重试退化成无退避狂打上游。
+- **优雅停止不再报 exit 1**：`srv.Shutdown` 的 5 秒收尾窗口到期后取消请求 `BaseContext`，在途的 429 无限重试 / 长流会立即收手并正常退出；此前会被记为 `shutdown error` 并以 1 退出。
+- 日志文件加载去掉「刚创建的文件不存在」这条不可达分支（并发删除时按空文件处理）。
+
+### 变更
+
+- 上游连接池：`MaxIdleConnsPerHost` 从默认 2 提到 32，并发 chat 不再反复建连 + TLS 握手。
+- `http.Server` 增加 `IdleTimeout`（90s）回收空闲 keep-alive 连接；仍不设 `ReadTimeout`（会误伤大请求体的上传）。
+- 文档：补充 WebSocket 不透传、gzip 请求体影响流式判定的已知限制；示例白名单精简为 2 个上游域名。
+
+### 新增
+
+- 回归用例：`delaysMs` / `retryAfterCapRatio` 上限校验与 `jitterDuration` 夹取、模糊配额走 `ambiguousRamp`、`-version` 输出、`idleTimeoutBody.Close` 幂等。
+
 ## [0.4.0] - 2026-12-06
 
 以当前 `master` 为基线发布：补齐 `0.3.1` 之后合入的全部能力，并加入可查询的版本号。

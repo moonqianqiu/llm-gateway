@@ -61,6 +61,7 @@ delay = decideDelay(retryAfterCapped, rampDelay, min(delaysMs), jitterRatio, sma
 ```
 
 - 正常 ramp 封顶 `10000 × 4 = 40s`；模糊 ramp 封顶 `30000 × 4 = 120s`。
+- `delaysMs` 单项上限 `600000`（10 分钟）、`retryAfterCapRatio` 上限 `1000`：两者再大都会在 `time.Duration` 乘法里溢出成负延迟，而负延迟会被 `sleepWithContext` 当成「无需等待」，重试直接退化成热循环。启动校验拒收超限值，`jitterDuration` 内另做运行期夹取兜底。
 - 缓坡在**单个 ramp 周期内递增、到顶后按取模回绕循环**（非全局单调）。
 - 两种典型行为：
   - 持续 `Retry-After: 60s`（normalRamp）→ `min(60s,40s)=40s`，缓坡恒 ≤10s，`delay` **恒为 40s**，表现为「被 Retry-After 压住」。

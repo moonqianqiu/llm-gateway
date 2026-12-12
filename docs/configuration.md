@@ -10,9 +10,7 @@
   "allowHttp": false,
   "allowedUpstreamHosts": [
     "developer.amd.com.cn",
-    "token.sensenova.cn",
-    "api.vsllm.cc",
-    "cn.vsllm.cc"
+    "token.sensenova.cn"
   ],
   "maxBodyBytes": 16777216,
   "logLevel": "info",
@@ -75,17 +73,17 @@
 | :--- | :--- | :--- | :--- |
 | `listen` | string | `127.0.0.1:18888` | 只允许 `127.0.0.1` / `::1` / `localhost` |
 | `allowHttp` | bool | `false` | 是否允许 `http://` 上游；默认关闭以防 Key 明文出网 |
-| `allowedUpstreamHosts` | []string | `[]`（shipped `config.json` 已填 4 个上游域名） | 上游 host 白名单（只填域名，可带端口；比较时会归一化端口/方括号/尾点/大小写，不要带协议或路径）。为空允许所有但启动打风险提示；**填上后，本机恶意网页借网关盲打内网（localhost CSRF）会被 403 挡住**——单人本机场景最便宜的安全修复 |
+| `allowedUpstreamHosts` | []string | `[]`（shipped `config.json` 已填 2 个上游域名） | 上游 host 白名单（只填域名，可带端口；比较时会归一化端口/方括号/尾点/大小写，不要带协议或路径）。为空允许所有但启动打风险提示；**填上后，本机恶意网页借网关盲打内网（localhost CSRF）会被 403 挡住**——单人本机场景最便宜的安全修复 |
 | `maxBodyBytes` | int | `16777216` | 重试路径请求体上限（16MB）。`/messages` 等端点带长上下文 / 图片时请求常超几百 KB，默认值留足余量；透传路径默认不受此限制，但命中需要改 body 的 `requestRules` 时，缓冲同样受此上限约束 |
 | `logLevel` | string | `info` | `debug` / `info` / `warn` / `error` |
 | `controlEnabled` | bool | `false`（shipped `config.json` 为 `true`） | 启用 `/__control/` 本地控制台（状态 / 日志尾部 / 优雅停止）；见 [运维与限制](operations.md#本地控制台) |
 | `logFile` | string | `""`（shipped `config.json` 为 `gateway.log`） | 非空时日志同时写入该文件（相对 CWD）；空 = 只写 stderr |
 | `logMaxLines` | int | `100` | 日志文件保留的最大行数（单文件，超出丢弃最旧行）；`logFile` 非空时须在 `[1,10000]` |
-| `normalRamp.delaysMs` | []int | 见示例 | 瞬时限流 / 未分类退避序列，循环使用 |
+| `normalRamp.delaysMs` | []int | 见示例 | 瞬时限流 / 未分类退避序列，循环使用；取值 `[1,600000]`（毫秒），超上限会让 `time.Duration` 乘法溢出成负延迟、退避退化成热循环，故启动即拒 |
 | `normalRamp.jitterRatio` | float | `0.25` | 抖动比例，范围 `[0,1]` |
-| `ambiguousRamp.delaysMs` | []int | 见示例 | 模糊配额退避序列，循环使用 |
+| `ambiguousRamp.delaysMs` | []int | 见示例 | 模糊配额退避序列，循环使用；上限同 `normalRamp` |
 | `ambiguousRamp.jitterRatio` | float | `0.25` | 同上 |
-| `retryAfterCapRatio` | int | `4` | `Retry-After` 封顶比例，封顶 = 所选 ramp 的 `max(delaysMs) × 该值` |
+| `retryAfterCapRatio` | int | `4` | `Retry-After` 封顶比例，封顶 = 所选 ramp 的 `max(delaysMs) × 该值`；取值 `[1,1000]`，防止乘法溢出后封顶失效 |
 | `responseHeaderTimeoutSec` | int | `120` | 等上游响应头的超时秒数；覆盖建连后到响应头之间，不掐断 SSE 长流。超时视为网络错误，按 `max5xxRetries` 重试，耗尽 → 502。**须大于上游自身的 524/504 触发时间**：标准版 Cloudflare 文档默认 ~100s，实测部分公益站 20–30s 就回——不确定链路时取 120 兜底两者；该超时只卡响应头，正常流式请求头到得快、不受影响。上游若在 ~60s 内必然回 504（如 Azure Application Gateway），可调小到 65 免得对死连接傻等 |
 | `nonStreamResponseHeaderTimeoutSec` | int | `600` | 仅用于请求体 `"stream": true` 之外的请求（重试路径）：非流式的响应头要等整段回答生成完才出，用短的 `responseHeaderTimeoutSec` 会把思考超过 2 分钟的长回答掐成 502。默认 600 与 openai SDK 默认整请求超时对齐；`0` = 不设上限，只受客户端超时约束（客户端断开即取消）。透传路径不复用它，见下一行 |
 | `passthroughResponseHeaderTimeoutSec` | int | `0`（回退到 `responseHeaderTimeoutSec`；shipped `config.json` 为 `600`） | 透传路径（chat / responses / messages 之外的端点）的响应头超时。图片生成等慢接口常超过 120s，shipped 配置单独放到 600；`0` = 复用 `responseHeaderTimeoutSec` |
@@ -117,6 +115,6 @@
 
 **加载顺序**：默认值 → `config.json` → 环境变量 `LISTEN` / `LOG_LEVEL`。未知键名（拼写错误）启动即报错，不静默忽略；配置文件必须是**单个 JSON 对象**（`null`、数组、尾随垃圾、第二个对象都启动报错）；`allowedUpstreamHosts` 条目必须是裸域名（含 scheme/路径会启动报错）；`logLevel`（含 `LOG_LEVEL` 环境变量）只接受 `debug` / `info` / `warn` / `error`，拼错同样启动报错。
 
-**启动校验**（任一失败即退出）：配置文件存在且是单个 JSON 对象；`listen` 为回环地址；`maxBodyBytes >= 1024`；`retryAfterCapRatio >= 1`；`responseHeaderTimeoutSec >= 1`；`nonStreamResponseHeaderTimeoutSec >= 0`；`passthroughResponseHeaderTimeoutSec >= 0`；`responseBodyIdleTimeoutSec >= 0`；`max5xxRetries >= -1`（`-1` = 无限）；`logFile` 非空时 `logMaxLines ∈ [1,10000]`；两个 ramp 的 `delaysMs` 非空且全部 `> 0`、`jitterRatio ∈ [0,1]`；`quotaExhaustedPatterns` / `rateLimitPatterns` / `ambiguousQuotaPatterns` 的每个 pattern `TrimSpace` 后非空；`requestRules` 的 name 非空且唯一、match 至少含 host/path、path 以 `/` 开头、`pathMatch` 合法、`setBody` 值均为合法 JSON、`setHeaders` 不注入传输层头且名字/值合法（无 CR/LF）。
+**启动校验**（任一失败即退出）：配置文件存在且是单个 JSON 对象；`listen` 为回环地址；`maxBodyBytes >= 1024`；`retryAfterCapRatio ∈ [1,1000]`；`responseHeaderTimeoutSec >= 1`；`nonStreamResponseHeaderTimeoutSec >= 0`；`passthroughResponseHeaderTimeoutSec >= 0`；`responseBodyIdleTimeoutSec >= 0`；`max5xxRetries >= -1`（`-1` = 无限）；`logFile` 非空时 `logMaxLines ∈ [1,10000]`；两个 ramp 的 `delaysMs` 非空且全部 `∈ [1,600000]`、`jitterRatio ∈ [0,1]`；`quotaExhaustedPatterns` / `rateLimitPatterns` / `ambiguousQuotaPatterns` 的每个 pattern `TrimSpace` 后非空；`requestRules` 的 name 非空且唯一、match 至少含 host/path、path 以 `/` 开头、`pathMatch` 合法、`setBody` 值均为合法 JSON、`setHeaders` 不注入传输层头且名字/值合法（无 CR/LF）。
 
 `max429BodyBytes` 是编译期常量 `64 * 1024`，**不是配置项**：429 响应体读取上限与请求体上限解耦，分类只需 body 前缀做子串匹配。

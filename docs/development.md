@@ -25,7 +25,8 @@ go test ./... -v
 - 透传路径独立响应头超时、`max5xxRetries=50` 实际 51 次尝试（不存在 20 硬上限）；
 - 响应体空闲超时（stage-2 与 429/5xx 错误体）、规则头不被客户端 `Connection` token 删除；
 - 控制台 `X-Frame-Options` / CSP、`streamResponse` 的读错误 / 客户端断开 / 写失败日志、`srv.ErrorLog` 经 `loggerWriter` 进入同一 Logger；
-- main 启动 bind 失败 exit 1 且不创建 `gateway.log`。
+- main 启动 bind 失败 exit 1 且不创建 `gateway.log`、`-version` 输出；
+- 退避时长溢出防护（`delaysMs` / `retryAfterCapRatio` 启动校验上限 + `jitterDuration` 运行期夹取）、模糊配额命中后走 `ambiguousRamp`、`idleTimeoutBody.Close` 幂等。
 
 > 本地 mock 用 `httptest.NewServer` 时需 `allowHttp: true`；`httptest.NewTLSServer` 可配合默认 `allowHttp: false`。
 > `-race` 需要 cgo + gcc，本机无 gcc 时跳过。
@@ -40,11 +41,11 @@ go test ./... -v
 发一个版本：
 
 ```bash
-git tag -a v0.4.0 -m "v0.4.0"
-git push origin v0.4.0
+git tag -a v0.4.1 -m "v0.4.1"
+git push origin v0.4.1
 ```
 
-发版前先在 `CHANGELOG.md` 里写好该版本章节（`## [0.4.0] - YYYY-MM-DD`），Release 说明会直接取这一段；`main.go` 中的 `version` 默认值也同步改成同一个号。`-version` 与 `/__control/status` 会返回运行中实例的版本。
+发版前先在 `CHANGELOG.md` 里写好该版本章节（`## [0.4.1] - YYYY-MM-DD`），Release 说明会直接取这一段；`main.go` 中的 `version` 默认值也同步改成同一个号。`-version` 与 `/__control/status` 会返回运行中实例的版本。
 
 `release.yml` 显式声明了 `permissions: contents: write`——仓库默认的 workflow 权限是只读，不声明会导致创建 Release 失败。
 
@@ -55,7 +56,7 @@ git push origin v0.4.0
 2.  版本变量 / 常量：version、hopByHopHeaders、max429BodyBytes、logRingSize、retryPathSuffixes + isRetryPath、错误消息、gatewayError
 3.  类型：Config, RampConfig, RequestRule, RuleMatch, Control, Classification, Logger（环形缓冲 + 单文件行数上限）, lineFile / newLogger, LogLevel, levelFromString, upstreamClients
 4.  newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout) → newHTTPClient(respHeaderTimeout)（第三个 passthrough client 由 main 按配置覆盖；ResponseHeaderTimeout 由配置传入、CheckRedirect）；client 在 main() 构造后经参数传递，无包级变量
-5.  main（-version；先 net.Listen 再建 logger，bind 失败 exit 1；启动日志带版本；srv.ErrorLog 接 Logger）/ loadConfig / validateConfig / validateRequestRules / validRuleName / validHeaderName / newControl / errCh + ctl.done + select 优雅关闭
+5.  main（-version；先 net.Listen 再建 logger，bind 失败 exit 1；启动日志带版本；`BaseContext` 承载请求 ctx、`IdleTimeout` 回收空闲连接；shutdown 先给 5s 收尾窗口，到点取消 `baseCtx` 让在途重试/长流收手，退出码 0；srv.ErrorLog 接 Logger）/ loadConfig / validateConfig / validateRequestRules / validRuleName / validHeaderName / newControl / errCh + ctl.done + select 优雅关闭
 6.  handle / isControlPath / extractUpstreamURL / normalizeHost / isLoopbackHost / isStreamRequest / matchRules / rulesNeedBody / rewriteBody / applyRuleHeaders / ruleNames / writeUpstreamFailure / handleChat / handlePassthrough
 7.  forwardWithRetry / isGatewayFailure / suppressRedirect / readBodySnippet / retryGatewayFailure / retryNetworkFailure / wrapGatewayFailure / buildSyntheticResponse
 8.  classify / matchesAny / extractTextForMatching / readLimited
@@ -67,4 +68,4 @@ git push origin v0.4.0
 
 ## 不做什么
 
-Key 池 / 轮换 / 降级、主动限流、配置热重载、完整管理 Web UI（仅本机 `/__control/` 状态页）、完整 SSE 缓冲、响应体修改、嵌套 JSON 路径（`a.b.c`）改写、按模型字段匹配、API Key 管理（无环境变量注入、无兜底）、非 chat 端点重试、`maxRetries`。
+Key 池 / 轮换 / 降级、主动限流、配置热重载、完整管理 Web UI（仅本机 `/__control/` 状态页）、完整 SSE 缓冲、响应体修改、嵌套 JSON 路径（`a.b.c`）改写、按模型字段匹配、API Key 管理（无环境变量注入、无兜底）、非 chat 端点重试、WebSocket / `Upgrade` 透传、`maxRetries`。

@@ -298,6 +298,27 @@ func TestComputeRampDelay(t *testing.T) {
 	}
 }
 
+// TestJitterDurationClampsOverflow：delaysMs 越过上限时 time.Duration 乘法会溢出成负值，
+// 负延迟被 sleepWithContext 当成 0 → 重试变热循环。jitterDuration 必须夹取而不是返回负值。
+func TestJitterDurationClampsOverflow(t *testing.T) {
+	for _, ratio := range []float64{0, 0.25, 1} {
+		d := jitterDuration(10_000_000_000_000, ratio) // 1e13ms，溢出区间
+		if d <= 0 {
+			t.Fatalf("ratio=%v: jitterDuration returned %v, must stay positive", ratio, d)
+		}
+		upper := time.Duration(float64(maxRampDelayMs)*(1+ratio)) * time.Millisecond
+		if d > upper {
+			t.Fatalf("ratio=%v: jitterDuration = %v, want clamped to <= %v", ratio, d, upper)
+		}
+	}
+	if d := jitterDuration(0, 0.25); d != 0 {
+		t.Errorf("jitterDuration(0) = %v, want 0", d)
+	}
+	if d := jitterDuration(-5, 0.25); d != 0 {
+		t.Errorf("jitterDuration(-5) = %v, want 0", d)
+	}
+}
+
 func TestDecideDelay(t *testing.T) {
 	// normalRamp: min=2000, jitter=0.25 → fixed 分支范围 [1500,2500]
 	const minMs = 2000
@@ -627,6 +648,24 @@ func TestIdleTimeoutBodyClosesStalledRead(t *testing.T) {
 	}
 }
 
+// TestIdleTimeoutBodyCloseIsIdempotent：Read 被空闲计时器踢掉之后再调到 Close，
+// 不能重复关底层 body（部分上游的 ReadCloser 二次 Close 会返回干扰日志的错误）。
+func TestIdleTimeoutBodyCloseIsIdempotent(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	body := newIdleTimeoutBody(pr, time.Hour)
+
+	if err := body.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := body.Close(); err != nil {
+		t.Fatalf("second Close must be a no-op, got %v", err)
+	}
+	if _, err := body.Read(make([]byte, 1)); err == nil {
+		t.Error("Read after Close must fail")
+	}
+}
+
 // gzipString 压缩 s；测试辅助，失败只会是环境问题，直接 panic。
 func gzipString(s string) []byte {
 	var buf bytes.Buffer
@@ -726,12 +765,12 @@ func TestRepoConfigFileLoads(t *testing.T) {
 	if cfg.LogFile != "gateway.log" || cfg.LogMaxLines != 100 {
 		t.Errorf("shipped log config drifted: file=%q max_lines=%d", cfg.LogFile, cfg.LogMaxLines)
 	}
-	// shipped 白名单守卫：增删上游域名时同步 config.json 与 README
+	// shipped 白名单守卫：增删上游域名时同步 config.json 与 docs/configuration.md
 	gotHosts := map[string]bool{}
 	for _, h := range cfg.AllowedUpstreamHosts {
 		gotHosts[h] = true
 	}
-	for _, h := range []string{"developer.amd.com.cn", "token.sensenova.cn", "api.vsllm.cc", "cn.vsllm.cc"} {
+	for _, h := range []string{"developer.amd.com.cn", "token.sensenova.cn"} {
 		if !gotHosts[h] {
 			t.Errorf("shipped allowedUpstreamHosts missing %q (got %v)", h, cfg.AllowedUpstreamHosts)
 		}
@@ -760,8 +799,11 @@ func TestValidateConfigRejects(t *testing.T) {
 		{"bad listen", func(c *Config) { c.Listen = "not-an-address" }},
 		{"tiny body", func(c *Config) { c.MaxBodyBytes = 100 }},
 		{"cap ratio 0", func(c *Config) { c.RetryAfterCapRatio = 0 }},
+		{"cap ratio too large", func(c *Config) { c.RetryAfterCapRatio = maxRetryAfterCapRatio + 1 }},
 		{"empty ramp", func(c *Config) { c.NormalRamp.DelaysMs = nil }},
 		{"zero delay", func(c *Config) { c.NormalRamp.DelaysMs = []int{0} }},
+		{"negative delay", func(c *Config) { c.AmbiguousRamp.DelaysMs = []int{-1} }},
+		{"delay over max", func(c *Config) { c.NormalRamp.DelaysMs = []int{maxRampDelayMs + 1} }},
 		{"jitter > 1", func(c *Config) { c.AmbiguousRamp.JitterRatio = 1.5 }},
 		{"responseHeaderTimeoutSec=0", func(c *Config) { c.ResponseHeaderTimeoutSec = 0 }},
 		{"max5xxRetries=-2", func(c *Config) { c.Max5xxRetries = -2 }},
@@ -871,6 +913,30 @@ func TestHelperProcessMain(t *testing.T) {
 		return
 	}
 	os.Args = []string{"llm-retry-gateway", "-config", os.Getenv("HELPER_CONFIG")}
+	main()
+	os.Exit(0)
+}
+
+// TestMainVersionFlag：-version 必须在读配置 / 建日志之前打印版本并退出 0，
+// 否则 CI 的 release 步骤（build 后立刻 `-version` 自检）会因为缺少 config.json 失败。
+func TestMainVersionFlag(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcessVersion")
+	cmd.Env = append(os.Environ(), "GO_WANT_HELPER_VERSION=1")
+	cmd.Dir = t.TempDir() // 故意不给 config.json，验证 -version 不依赖配置文件
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper -version: %v; output=%s", err, out)
+	}
+	if want := "llm-retry-gateway " + version; !strings.Contains(string(out), want) {
+		t.Errorf("output = %q, want %q", out, want)
+	}
+}
+
+func TestHelperProcessVersion(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_VERSION") != "1" {
+		return
+	}
+	os.Args = []string{"llm-retry-gateway", "-version"}
 	main()
 	os.Exit(0)
 }
@@ -1226,6 +1292,51 @@ func TestE2E_QuotaExhaustedPassthrough(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Errorf("quota exhausted must NOT retry, got %d calls", got)
+	}
+}
+
+// TestE2E_AmbiguousQuotaUsesAmbiguousRamp：insufficient_quota 属「模糊配额」——必须走
+// ambiguousRamp 且继续重试。两条 ramp 给不同的 base 延迟（1ms / 2ms），用日志里的 ramp_ms 断言。
+func TestE2E_AmbiguousQuotaUsesAmbiguousRamp(t *testing.T) {
+	cfg := testConfig()
+	cfg.NormalRamp = RampConfig{DelaysMs: []int{1}, JitterRatio: 0}
+	cfg.AmbiguousRamp = RampConfig{DelaysMs: []int{2}, JitterRatio: 0}
+
+	ctl := testControl(false)
+	ctl.logger = &Logger{level: LevelInfo, out: log.New(io.Discard, "", 0)}
+
+	var calls int32
+	up := httptest.NewServer(failThenSSE(&calls, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"insufficient_quota"}}`))
+	}, 1))
+	t.Cleanup(up.Close)
+	gw := startGatewayWithControl(t, cfg, newUpstreamClients(10*time.Second, 10*time.Second), ctl)
+	t.Cleanup(gw.Close)
+
+	req, err := http.NewRequest(http.MethodPost, gatewayTarget(gw, up, "/v1/chat/completions"), strings.NewReader(`{"model":"x","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK || string(body) != "data: ok\n\n" {
+		t.Fatalf("status = %d, body = %q", resp.StatusCode, body)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Errorf("upstream calls = %d, want 2 (ambiguous quota must retry once)", got)
+	}
+	logs := strings.Join(ctl.logger.tail(logRingSize), "\n")
+	if !strings.Contains(logs, "class=ambiguous_quota") {
+		t.Errorf("classifier log missing class=ambiguous_quota:\n%s", logs)
+	}
+	if !strings.Contains(logs, "ramp_ms=2") {
+		t.Errorf("ambiguousRamp not used (want ramp_ms=2):\n%s", logs)
 	}
 }
 

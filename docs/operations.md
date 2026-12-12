@@ -13,7 +13,7 @@
 | `/__control/` | GET | 内嵌 HTML 页面（浅色）：运行时长 / 请求数 / PID、最近 100 行日志（每 2 秒刷新）、停止按钮 |
 | `/__control/status` | GET | JSON：`version` / `pid` / `uptimeSeconds` / `listen` / `configPath` / `logLevel` / `requests` |
 | `/__control/logs?tail=N` | GET | JSON：最近 N 行日志（内存环形缓冲，最多 100 行；`tail` 缺省 100） |
-| `/__control/shutdown` | POST | 优雅停止：返回 202 后走 `srv.Shutdown`（最多等 5 秒） |
+| `/__control/shutdown` | POST | 优雅停止：返回 202 后走 `srv.Shutdown`（最多等 5 秒；到点取消在途请求的 ctx 让重试循环/长流立刻收手，再退出，退出码 0） |
 
 **安全边界**：控制接口复用同一回环监听与 Host 校验；所有有副作用的 API 必须带 `X-Control: 1`。浏览器跨站请求带自定义头会先发预检（OPTIONS），网关不回 CORS 头，真实请求发不出去——挡住「恶意网页偷偷停网关」的 CSRF。页面本身不需要该头（地址栏导航带不了自定义头，且无副作用）。页面响应还带 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`，防止恶意页面用 iframe 嵌控制台做 clickjacking。不引入 token：`config.json` 是入库文件，不适合放密钥；本机其他用户/进程本来就能 `taskkill`，token 收益有限。若网关进程已死或端口没起来，页面也打不开，用 `stop.bat` / 任务管理器兜底。
 
@@ -56,12 +56,14 @@
 
 - 重试路径只认三个后缀：`/chat/completions`、`/responses`、`/messages`（尾部斜杠忽略）。其余端点（`/embeddings`、`/messages/count_tokens` 等）走透传：不重试、不包装。重试路径固定 `POST`。
 - 3xx 只保留状态码，`Location` / `Content-Location` 会被摘掉：防止客户端 SDK 自动跟随重定向、绕过网关白名单与重试。需要跟随重定向的调用方请自行处理。
+- WebSocket / `Upgrade` 不透传：`Upgrade` 是逐跳头，请求侧和响应侧都会被删除，所以 `ws://` / `wss://` 经网关走不通。需要长连接推送的端点请直连上游。
 - 429 配额耗尽透传与 5xx 非 HTML 透传的响应体都固定截断到前 64KB（`max429BodyBytes`），**非字节级透传**：`Content-Length` 按截断后长度重写，截断的 JSON/gzip 副本可能无法被客户端解析。超长错误体极罕见，命中截断时网关会打 Warn 日志。
 - 429 响应体截断时是提前 `Close`（未读到 EOF），该连接不会归还共享连接池；错误响应场景可接受。
 
 ### 压缩响应体
 
 - 压缩响应体（重试路径）：openai SDK 等客户端默认带 `Accept-Encoding`，Go Transport 此时**不会**自动解压；若原样转发，gzip 压缩的 429 会让分类器拿到压缩字节——`ClassQuotaExhausted` 永不命中，已明确耗尽的配额被无限重试；gzip 压缩的 5xx HTML 错误页同样检测失效，原样漏给 agent。因此重试路径转发前**删除**客户端的 `Accept-Encoding`：Transport 自行只协商 gzip 并透明解压，网关始终读到明文，上述两种情形都被正常处理（有回归用例）。副作用：重试路径回给客户端的响应体总是明文（`br`/`zstd` 不再协商）——回环本机流量，无实际代价。残余盲区：上游无视 `Accept-Encoding` 强行返回非 gzip 压缩体（极罕见），退化为分类不出 / 原样透传。passthrough 路径不检测响应体，`Accept-Encoding` 仍原样转发。
+- 压缩请求体（重试路径）：客户端若把请求体压成 gzip（主流 SDK 默认不压），`isStreamRequest` 读不到 `stream` 字段，按非流式处理、改用 `nonStreamResponseHeaderTimeoutSec`；body 与 `Content-Encoding` 仍原样转发，不影响正确性，只影响超时选择。
 
 ### 超时与时间预算
 

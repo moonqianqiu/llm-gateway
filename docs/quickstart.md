@@ -26,7 +26,7 @@ go build -o llm-retry-gateway.exe .
 
 ```bash
 ./llm-retry-gateway.exe -version
-# llm-retry-gateway 0.4.0
+# llm-retry-gateway 0.4.1
 ```
 
 版本号也会写进启动日志与 `/__control/status`。发版时由 `release.yml` 按 tag 通过 `-ldflags "-X main.version=<tag>"` 注入；本地构建使用 `main.go` 里的默认值。完整版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
@@ -37,7 +37,7 @@ Windows 下也可直接运行 `build.bat`（先 `go vet ./...`，再带 `-trimpa
 
 ## 开机自启与本地控制台（Windows）
 
-`controlEnabled: true` 时，浏览器打开 `http://127.0.0.1:18888/__control/` 即可管理网关（状态、最近日志、停止按钮）。停止走 `srv.Shutdown`，最多等 5 秒让在途请求收尾。
+`controlEnabled: true` 时，浏览器打开 `http://127.0.0.1:18888/__control/` 即可管理网关（状态、最近日志、停止按钮）。停止走 `srv.Shutdown`，最多等 5 秒让在途请求收尾；到点仍未结束就取消它们的 ctx（在途重试循环 / 长流立即收手）再退出，退出码 0。
 
 不想看到控制台窗口时，把 `start-hidden.vbs` 的快捷方式放进启动文件夹（`Win+R` → `shell:startup`）：VBS 以隐藏窗口启动 `llm-retry-gateway.exe`；日志由程序写入 `gateway.log`（只保留最近 `logMaxLines` 行，默认 100）。配套脚本：
 

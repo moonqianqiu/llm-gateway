@@ -3,9 +3,7 @@
   "allowHttp": false,
   "allowedUpstreamHosts": [
     "developer.amd.com.cn",
-    "token.sensenova.cn",
-    "api.vsllm.cc",
-    "cn.vsllm.cc"
+    "token.sensenova.cn"
   ],
   "maxBodyBytes": 16777216,
   "logLevel": "info",

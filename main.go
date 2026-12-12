@@ -41,12 +41,24 @@ import (
 
 // version 是网关版本号。Release 工作流用 -ldflags "-X main.version=<tag>" 注入；
 // 源码里的默认值供本地 go build / go run 使用，发版时与 tag 保持一致。
-var version = "0.4.0"
+var version = "0.4.1"
 
 const max429BodyBytes = 64 << 10 // 65536，429 分类 / 5xx HTML 检测共用的响应体读取上限，与 maxBodyBytes 解耦
 
 // logRingSize 是 /__control/logs 能看到的最大日志行数；内存占用上限约 100 行 × 单行长度。
 const logRingSize = 100
+
+// maxRampDelayMs 是 ramp.delaysMs 单项上限（10 分钟，远超任何合理退避）。
+// 超过它 time.Duration(v) * time.Millisecond 会整型溢出成负值，而负延迟会被
+// sleepWithContext 当作「无需等待」，429 / 5xx 重试就退化成无退避的热循环。
+const maxRampDelayMs = 600_000
+
+// maxRetryAfterCapRatio 是 retryAfterCapRatio 上限。封顶 = max(delaysMs) × 该值，
+// 再大同样会在 Duration 乘法里溢出（溢出后 capRetryAfter 只能放弃封顶）。
+const maxRetryAfterCapRatio = 1000
+
+// shutdownGrace 是优雅停止时给在途请求的收尾窗口；到点仍未结束就取消它们。
+const shutdownGrace = 5 * time.Second
 
 // retryPathSuffixes 列出走「缓冲请求体 → 429/5xx 重试 → HTML 包装」的端点：
 // OpenAI /chat/completions、/responses，Anthropic /messages。其余路径直接透传。
@@ -287,11 +299,9 @@ func newLineFile(path string, maxLines int) (*lineFile, error) {
 	}
 	_ = f.Close()
 	w := &lineFile{path: path, maxLines: maxLines}
+	// OpenFile 已确保文件存在；仅当它在这两步之间被外部删除时才会 NotExist，按空文件处理。
 	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return w, nil
-		}
+	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
@@ -389,6 +399,9 @@ func newUpstreamClients(streamHeaderTimeout, nonStreamHeaderTimeout time.Duratio
 func newHTTPClient(respHeaderTimeout time.Duration) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = respHeaderTimeout
+	// DefaultTransport 每个 host 只留 2 条空闲连接：并发 chat 超过 2 时每条新请求都要
+	// 重新建连 + TLS 握手。网关的上游数量很少、并发段集中，放大空闲池让突发流量复用连接。
+	tr.MaxIdleConnsPerHost = 32
 	return &http.Client{
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -496,8 +509,8 @@ func validateConfig(cfg *Config) error {
 	if cfg.MaxBodyBytes < 1024 {
 		return fmt.Errorf("maxBodyBytes must be >= 1024, got %d", cfg.MaxBodyBytes)
 	}
-	if cfg.RetryAfterCapRatio < 1 {
-		return fmt.Errorf("retryAfterCapRatio must be >= 1, got %d", cfg.RetryAfterCapRatio)
+	if cfg.RetryAfterCapRatio < 1 || cfg.RetryAfterCapRatio > maxRetryAfterCapRatio {
+		return fmt.Errorf("retryAfterCapRatio must be in [1,%d], got %d", maxRetryAfterCapRatio, cfg.RetryAfterCapRatio)
 	}
 	if cfg.ResponseHeaderTimeoutSec < 1 {
 		return fmt.Errorf("responseHeaderTimeoutSec must be >= 1, got %d", cfg.ResponseHeaderTimeoutSec)
@@ -556,8 +569,10 @@ func validateConfig(cfg *Config) error {
 			return fmt.Errorf("%s.delaysMs must not be empty", name)
 		}
 		for _, v := range ramp.DelaysMs {
-			if v <= 0 {
-				return fmt.Errorf("%s.delaysMs values must be > 0, got %d", name, v)
+			// 上限不只是「太慢」：time.Duration(v) * time.Millisecond 溢出为负后，
+			// sleepWithContext 会立即放行，重试循环变成热循环。
+			if v <= 0 || v > maxRampDelayMs {
+				return fmt.Errorf("%s.delaysMs values must be in [1,%d] ms, got %d", name, maxRampDelayMs, v)
 			}
 		}
 		if ramp.JitterRatio < 0 || ramp.JitterRatio > 1 {
@@ -752,13 +767,22 @@ func main() {
 		logger.Info("control endpoints enabled: http://%s/__control/", cfg.Listen)
 	}
 
+	// baseCtx 是所有请求 ctx 的父：优雅停止超时后取消它，在途的 429 / 5xx 重试循环与流式转发
+	// 会立刻收手，而不是靠 os.Exit 硬切（硬切会把正常停止记成 exit 1，还可能切断正在写的响应）。
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
 	srv := &http.Server{
 		Addr: cfg.Listen,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			handle(w, r, cfg, logger, clients, ctl)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
-		ErrorLog:          log.New(loggerWriter{logger}, "", 0),
+		// 只设 IdleTimeout（空闲 keep-alive 连接回收）；不设 ReadTimeout：它把长请求体的上传
+		// 也算进总预算，回环场景只会误伤大请求，慢头发送已由 ReadHeaderTimeout 兜住。
+		IdleTimeout: 90 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+		ErrorLog:    log.New(loggerWriter{logger}, "", 0),
 	}
 
 	errCh := make(chan error, 1)
@@ -784,11 +808,19 @@ func main() {
 		exitCode = 1
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		logger.Error("shutdown error: %v", err)
-		exitCode = 1
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownGrace)
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	cancelShutdown()
+	if shutdownErr != nil {
+		// 收尾窗口内没排空：典型是 429 无限重试或长流。取消 baseCtx 让在途 handler 立即返回，
+		// 再给 1 秒退场——这是「停止网关」的预期行为，不是故障，退出码保持 0。
+		logger.Warn("shutdown grace expired, cancelling in-flight requests: %v", shutdownErr)
+		cancelBase()
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), time.Second)
+		if err := srv.Shutdown(drainCtx); err != nil {
+			logger.Warn("in-flight requests still running after cancel: %v", err)
+		}
+		cancelDrain()
 	}
 	if exitCode != 0 {
 		os.Exit(exitCode)
@@ -1031,6 +1063,8 @@ func handleChat(w http.ResponseWriter, r *http.Request, u *url.URL, cfg *Config,
 	bodyKeys, headerKeys := 0, 0
 	if len(rules) > 0 {
 		if rulesNeedBody(rules) {
+			// 改写失败时 applyBodyRules 返回原 body 并已打 Warn；重试循环照常转发原样 body，
+			// 不需要回滚，故这里忽略 ok。
 			bodyBytes, bodyKeys, _ = applyBodyRules(bodyBytes, rules, logger, reqID)
 		}
 		header = r.Header.Clone()
@@ -1511,14 +1545,19 @@ func computeRampDelay(ramp *RampConfig, index int) time.Duration {
 	return jitterDuration(v, ramp.JitterRatio)
 }
 
-// jitterDuration 返回 v×(1±ratio) 的随机时长，保底非负。
+// jitterDuration 返回 v×(1±ratio) 的随机时长。
 // computeRampDelay 与 decideDelay 共用同一抖动公式，保证语义一致。
+// v 先夹到 maxRampDelayMs：time.Duration(v) * time.Millisecond 在 v 过大时会溢出成负值，
+// 负延迟会被 sleepWithContext 当成 0 等待（热循环）。启动校验已拒收超限值，这里是运行期兜底。
 func jitterDuration(v int, ratio float64) time.Duration {
+	if v <= 0 {
+		return 0
+	}
+	if v > maxRampDelayMs {
+		v = maxRampDelayMs
+	}
 	jitter := float64(v) * ratio
 	actual := float64(v) - jitter + mrand.Float64()*2*jitter
-	if actual < 0 {
-		actual = 0
-	}
 	return time.Duration(actual) * time.Millisecond
 }
 
