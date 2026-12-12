@@ -15,6 +15,14 @@ Agent 的 base_url = http://127.0.0.1:18888/https://api.openai.com/v1
 
 Go 标准库 only，单文件 `main.go`，无第三方依赖，不管理任何 API Key。
 
+## 本地控制台
+
+开启 `controlEnabled` 后，浏览器打开 `http://127.0.0.1:18888/__control/`，可查看运行时长、请求数、监听地址、PID 与最近 100 行日志，并一键优雅停止。
+
+<img src="docs/control-console.png" width="860" alt="本地控制台：运行时长、请求数、监听地址、PID 与最近 100 行重试日志">
+
+更多说明见 [运维与限制](docs/operations.md#本地控制台)。
+
 ## 核心特性
 
 - **429 无限重试，5xx 与网络错误共用有限预算**：502/503/504、Cloudflare 52x、Anthropic 529 与网络错误共用 `max5xxRetries`；chat 路径耗尽后 HTML 错误页包装为 OpenAI 兼容 JSON，网络错误回 502。**5xx 重放可能让已执行的非幂等请求重复生成/计费，敏感端点把 `max5xxRetries` 设为 `0`。**
@@ -22,7 +30,7 @@ Go 标准库 only，单文件 `main.go`，无第三方依赖，不管理任何 A
 - **三路超时**：流式、非流式、透传分别使用 `responseHeaderTimeoutSec`、`nonStreamResponseHeaderTimeoutSec`、`passthroughResponseHeaderTimeoutSec`；响应体还有可选的 `responseBodyIdleTimeoutSec` 空闲超时。
 - **请求体默认原样透传，可按规则改写**：仅重试路径缓冲请求体；透传路径只有命中需要改 body 的 `requestRules` 才缓冲。
 - **默认安全边界**：只监听回环、默认只放行 `https://` 上游、支持 host 白名单与 Host 头校验（防 DNS rebinding）。
-- **可选本地控制台 + 单文件日志**：控制台只走回环，写操作要求 `X-Control: 1`；`gateway.log` 单文件只保留最近 `logMaxLines` 行。截图与安全边界见 [运维与限制](docs/operations.md#本地控制台)。
+- **可选本地控制台 + 单文件日志**：控制台只走回环，写操作要求 `X-Control: 1`；`gateway.log` 单文件只保留最近 `logMaxLines` 行。安全边界见 [运维与限制](docs/operations.md#本地控制台)。
 
 ## 快速开始
 
