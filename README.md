@@ -1,8 +1,8 @@
-# llm-retry-gateway
+# llm-gateway
 
-[![CI](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/ci.yml)
-[![Release](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/release.yml/badge.svg)](https://github.com/moonqianqiu/llm-retry-gateway/actions/workflows/release.yml)
-[![Version](https://img.shields.io/github/v/release/moonqianqiu/llm-retry-gateway?sort=semver&label=release)](https://github.com/moonqianqiu/llm-retry-gateway/releases/latest)
+[![CI](https://github.com/moonqianqiu/llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/moonqianqiu/llm-gateway/actions/workflows/ci.yml)
+[![Release](https://github.com/moonqianqiu/llm-gateway/actions/workflows/release.yml/badge.svg)](https://github.com/moonqianqiu/llm-gateway/actions/workflows/release.yml)
+[![Version](https://img.shields.io/github/v/release/moonqianqiu/llm-gateway?sort=semver&label=release)](https://github.com/moonqianqiu/llm-gateway/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 本地单文件 Go HTTP 代理网关。把 OpenAI 兼容客户端的 base URL 指向网关，网关从请求路径里剥出真实上游地址并转发；对 `/chat/completions`（主）、`/responses`、`/messages`，以及 Gemini / Vertex 原生端点 `:generateContent`、`:streamGenerateContent` 的 HTTP 429 做无限自动重试，并按需处理 5xx / 网络错误；另可按 `requestRules` 改写命中请求的 JSON 请求体顶层字段与请求头；开启 `controlEnabled` 后提供一个只监听回环的 `/__control/` 本地控制台。
@@ -35,17 +35,17 @@ Go 标准库 only，单文件 `main.go`，无第三方依赖，不管理任何 A
 ## 快速开始
 
 ```bash
-git clone https://github.com/moonqianqiu/llm-retry-gateway.git
-cd llm-retry-gateway
-go build -o llm-retry-gateway.exe .
-./llm-retry-gateway -config config.json
+git clone https://github.com/moonqianqiu/llm-gateway.git
+cd llm-gateway
+go build -o llm-gateway.exe .
+./llm-gateway -config config.json
 ```
 
 查看版本（同时会出现在启动日志与 `/__control/status` 里）：
 
 ```bash
-./llm-retry-gateway.exe -version
-# llm-retry-gateway 0.5.0
+./llm-gateway.exe -version
+# llm-gateway 0.5.0
 ```
 
 发版时版本号由 `release.yml` 按 tag 通过 `-ldflags "-X main.version=<tag>"` 注入；本地 `go build` 取 `main.go` 中 `version` 的默认值。版本历史见 [CHANGELOG.md](CHANGELOG.md)。

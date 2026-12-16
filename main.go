@@ -1,4 +1,4 @@
-// llm-retry-gateway — 本地 LLM 429 重试代理网关（单文件、Go 标准库 only）。
+// llm-gateway — 本地 LLM 429 重试代理网关（单文件、Go 标准库 only）。
 //
 // Agent 把 OpenAI 兼容 base URL 指向 http://127.0.0.1:18888/https://upstream.host/v1，
 // 网关剥离前缀后转发到真实上游；/chat/completions、/responses、/messages，以及
@@ -822,7 +822,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("llm-retry-gateway %s\n", version)
+		fmt.Printf("llm-gateway %s\n", version)
 		return
 	}
 
@@ -843,7 +843,7 @@ func main() {
 		_ = ln.Close()
 		log.Fatalf("logger error: %v", err)
 	}
-	logger.Info("llm-retry-gateway %s starting (config=%s)", version, *configPath)
+	logger.Info("llm-gateway %s starting (config=%s)", version, *configPath)
 	if cfg.LogFile != "" {
 		logger.Info("log file %s (max_lines=%d)", cfg.LogFile, cfg.LogMaxLines)
 	}
@@ -1538,7 +1538,7 @@ func retryNetworkFailure(ctx context.Context, cause error, rampIndex, hardRetrie
 func wrapGatewayFailure(resp *http.Response, bodySnippet []byte, truncated bool, logger *Logger, reqID string) *http.Response {
 	lower := strings.ToLower(string(bodySnippet))
 	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype html") {
-		errorJSON := fmt.Sprintf(`{"error": {"message": "Upstream returned %d with an HTML error page; intercepted and wrapped by llm-retry-gateway.", "type": "upstream_error"}}`, resp.StatusCode)
+		errorJSON := fmt.Sprintf(`{"error": {"message": "Upstream returned %d with an HTML error page; intercepted and wrapped by llm-gateway.", "type": "upstream_error"}}`, resp.StatusCode)
 		resp = buildSyntheticResponse(resp, []byte(errorJSON))
 		resp.Header.Set("Content-Type", "application/json; charset=utf-8")
 		resp.Header.Del("Content-Encoding") // 新 body 是明文 JSON，原压缩标注必须摘掉
@@ -2021,7 +2021,7 @@ const controlPageHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>llm-retry-gateway</title>
+<title>llm-gateway</title>
 <style>
   :root{
     --bg:#f4f6fa; --card:#fff; --line:#e3e8f0; --text:#1f2937; --muted:#6b7280;
@@ -2063,7 +2063,7 @@ const controlPageHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <header>
-    <h1>llm-retry-gateway<span class="ver" id="ver"></span></h1>
+    <h1>llm-gateway<span class="ver" id="ver"></span></h1>
     <span class="pill"><span class="dot" id="dot"></span><span id="state">连接中…</span></span>
   </header>
 

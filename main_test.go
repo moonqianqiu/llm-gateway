@@ -989,7 +989,7 @@ func TestHelperProcessMain(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_MAIN") != "1" {
 		return
 	}
-	os.Args = []string{"llm-retry-gateway", "-config", os.Getenv("HELPER_CONFIG")}
+	os.Args = []string{"llm-gateway", "-config", os.Getenv("HELPER_CONFIG")}
 	main()
 	os.Exit(0)
 }
@@ -1004,7 +1004,7 @@ func TestMainVersionFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("helper -version: %v; output=%s", err, out)
 	}
-	if want := "llm-retry-gateway " + version; !strings.Contains(string(out), want) {
+	if want := "llm-gateway " + version; !strings.Contains(string(out), want) {
 		t.Errorf("output = %q, want %q", out, want)
 	}
 }
@@ -1013,7 +1013,7 @@ func TestHelperProcessVersion(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_VERSION") != "1" {
 		return
 	}
-	os.Args = []string{"llm-retry-gateway", "-version"}
+	os.Args = []string{"llm-gateway", "-version"}
 	main()
 	os.Exit(0)
 }
@@ -2899,7 +2899,7 @@ func TestControlPageServed(t *testing.T) {
 		t.Errorf("Content-Security-Policy = %q, want frame-ancestors 'none'", got)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	for _, want := range []string{"llm-retry-gateway", "X-Control", "/__control/shutdown"} {
+	for _, want := range []string{"llm-gateway", "X-Control", "/__control/shutdown"} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("page does not contain %q", want)
 		}

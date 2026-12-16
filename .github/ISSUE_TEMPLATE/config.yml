@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: 下载最新版本
-    url: https://github.com/moonqianqiu/llm-retry-gateway/releases/latest
-    about: 预编译的 llm-retry-gateway.exe 与 SHA256SUMS.txt
+    url: https://github.com/moonqianqiu/llm-gateway/releases/latest
+    about: 预编译的 llm-gateway.exe 与 SHA256SUMS.txt
   - name: 先看 README
-    url: https://github.com/moonqianqiu/llm-retry-gateway#readme
+    url: https://github.com/moonqianqiu/llm-gateway#readme
     about: 配置项、重试行为、已知限制都在这里

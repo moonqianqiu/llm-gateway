@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: 版本
-      description: 运行 `llm-retry-gateway.exe -version` 的输出
-      placeholder: llm-retry-gateway 0.4.0
+      description: 运行 `llm-gateway.exe -version` 的输出
+      placeholder: llm-gateway 0.4.0
     validations:
       required: true
   - type: dropdown

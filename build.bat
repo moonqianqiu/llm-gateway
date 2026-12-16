@@ -4,9 +4,9 @@ chcp 65001 >nul
 pushd "%~dp0"
 
 go vet ./... || goto :fail
-go build -trimpath -ldflags "-s -w" -o llm-retry-gateway.exe || goto :fail
+go build -trimpath -ldflags "-s -w" -o llm-gateway.exe || goto :fail
 
-echo 构建完成: llm-retry-gateway
+echo 构建完成: llm-gateway
 pause
 popd
 exit /b 0

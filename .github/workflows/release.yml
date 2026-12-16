@@ -48,13 +48,13 @@ jobs:
         shell: bash
         run: |
           VERSION="${TAG#v}"
-          go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o llm-retry-gateway.exe
-          ./llm-retry-gateway.exe -version
+          go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o llm-gateway.exe
+          ./llm-gateway.exe -version
 
       - name: Checksum
         shell: bash
         run: |
-          sha256sum llm-retry-gateway.exe > SHA256SUMS.txt
+          sha256sum llm-gateway.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Release notes from CHANGELOG
@@ -74,9 +74,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -s release-notes.md ]; then
-            gh release create "$TAG" llm-retry-gateway.exe SHA256SUMS.txt \
-              --title "llm-retry-gateway $TAG" --notes-file release-notes.md --latest
+            gh release create "$TAG" llm-gateway.exe SHA256SUMS.txt \
+              --title "llm-gateway $TAG" --notes-file release-notes.md --latest
           else
-            gh release create "$TAG" llm-retry-gateway.exe SHA256SUMS.txt \
-              --title "llm-retry-gateway $TAG" --generate-notes --latest
+            gh release create "$TAG" llm-gateway.exe SHA256SUMS.txt \
+              --title "llm-gateway $TAG" --generate-notes --latest
           fi

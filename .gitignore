@@ -6,8 +6,8 @@
 *.dylib
 
 # Built gateway binary
-llm-retry-gateway
-llm-retry-gateway.exe
+llm-gateway
+llm-gateway.exe
 
 # Go test artifacts
 *.test

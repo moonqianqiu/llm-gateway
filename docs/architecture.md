@@ -94,7 +94,7 @@ delay = decideDelay(retryAfterCapped, rampDelay, min(delaysMs), jitterRatio, sma
 重试耗尽后，若响应体含 `<html` / `<!doctype html`（大小写不敏感），拦截并包装为 OpenAI 兼容 JSON：
 
 ```json
-{"error":{"message":"Upstream returned <code> with an HTML error page; intercepted and wrapped by llm-retry-gateway.","type":"upstream_error"}}
+{"error":{"message":"Upstream returned <code> with an HTML error page; intercepted and wrapped by llm-gateway.","type":"upstream_error"}}
 ```
 
 `Content-Type` 覆写为 `application/json; charset=utf-8`，同时摘掉 `Content-Encoding`（新 body 是明文）；非 HTML 响应体以 `max429BodyBytes`（64KB）截断副本透传——超长错误体极罕见，但截断的 JSON 可能不再是合法 JSON。**该逻辑仅覆盖 chat 路径**；passthrough 路径的 5xx 仍原样透传、不重试。

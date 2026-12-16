@@ -1,7 +1,7 @@
 # 变更记录
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)，版本号与 Git tag（`vX.Y.Z`）一一对应。
-`0.4.0` 起，版本号在编译期通过 `-ldflags "-X main.version=<tag>"` 注入，可用 `llm-retry-gateway.exe -version` 查看，也会出现在启动日志与 `/__control/status` 响应里。
+`0.4.0` 起，版本号在编译期通过 `-ldflags "-X main.version=<tag>"` 注入，可用 `llm-gateway.exe -version` 查看，也会出现在启动日志与 `/__control/status` 响应里。
 
 ## [Unreleased]
 

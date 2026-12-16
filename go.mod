@@ -1,3 +1,3 @@
-module llm-retry-gateway
+module llm-gateway
 
 go 1.21
