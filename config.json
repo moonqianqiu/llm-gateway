@@ -3,7 +3,8 @@
   "allowHttp": false,
   "allowedUpstreamHosts": [
     "developer.amd.com.cn",
-    "token.sensenova.cn"
+    "token.sensenova.cn",
+    "ai.gitee.com"
   ],
   "maxBodyBytes": 16777216,
   "logLevel": "info",
@@ -54,6 +55,17 @@
       "setBody": {
         "watermark": false,
         "self_correction": true
+      }
+    },
+    {
+      "name": "qwen-embedding-dimensions-4096",
+      "match": {
+        "upstreamHost": "ai.gitee.com",
+        "path": "/v1/embeddings",
+        "method": "POST"
+      },
+      "setBody": {
+        "dimensions": 4096
       }
     }
   ]

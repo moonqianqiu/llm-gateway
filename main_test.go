@@ -840,14 +840,15 @@ func TestRepoConfigFileLoads(t *testing.T) {
 	for _, h := range cfg.AllowedUpstreamHosts {
 		gotHosts[h] = true
 	}
-	for _, h := range []string{"developer.amd.com.cn", "token.sensenova.cn"} {
+	for _, h := range []string{"developer.amd.com.cn", "token.sensenova.cn", "ai.gitee.com"} {
 		if !gotHosts[h] {
 			t.Errorf("shipped allowedUpstreamHosts missing %q (got %v)", h, cfg.AllowedUpstreamHosts)
 		}
 	}
-	// shipped 改写规则守卫：SenseNova 图片接口必须注入去水印字段，增删规则时同步 config.json 与 README
-	if len(cfg.RequestRules) != 1 {
-		t.Fatalf("shipped requestRules = %d, want 1", len(cfg.RequestRules))
+	// shipped 改写规则守卫：SenseNova 图片接口必须注入去水印字段，Qwen Embedding 接口必须强制
+	// dimensions=4096；增删规则时同步 config.json 与 docs/configuration.md
+	if len(cfg.RequestRules) != 2 {
+		t.Fatalf("shipped requestRules = %d, want 2", len(cfg.RequestRules))
 	}
 	rule := cfg.RequestRules[0]
 	if rule.Name != "sensenova-image-no-watermark" ||
@@ -857,6 +858,16 @@ func TestRepoConfigFileLoads(t *testing.T) {
 	}
 	if string(rule.SetBody["watermark"]) != "false" || string(rule.SetBody["self_correction"]) != "true" {
 		t.Errorf("shipped rule injections drifted: %v", rule.SetBody)
+	}
+	embedRule := cfg.RequestRules[1]
+	if embedRule.Name != "qwen-embedding-dimensions-4096" ||
+		embedRule.Match.UpstreamHost != "ai.gitee.com" ||
+		embedRule.Match.Path != "/v1/embeddings" ||
+		!strings.EqualFold(embedRule.Match.Method, "POST") {
+		t.Errorf("shipped embedding rule drifted: %+v", embedRule)
+	}
+	if len(embedRule.SetBody) != 1 || string(embedRule.SetBody["dimensions"]) != "4096" {
+		t.Errorf("shipped embedding rule injections drifted: %v", embedRule.SetBody)
 	}
 }
 

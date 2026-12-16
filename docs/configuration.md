@@ -10,7 +10,8 @@
   "allowHttp": false,
   "allowedUpstreamHosts": [
     "developer.amd.com.cn",
-    "token.sensenova.cn"
+    "token.sensenova.cn",
+    "ai.gitee.com"
   ],
   "maxBodyBytes": 16777216,
   "logLevel": "info",
@@ -62,6 +63,17 @@
         "watermark": false,
         "self_correction": true
       }
+    },
+    {
+      "name": "qwen-embedding-dimensions-4096",
+      "match": {
+        "upstreamHost": "ai.gitee.com",
+        "path": "/v1/embeddings",
+        "method": "POST"
+      },
+      "setBody": {
+        "dimensions": 4096
+      }
     }
   ]
 }
@@ -73,7 +85,7 @@
 | :--- | :--- | :--- | :--- |
 | `listen` | string | `127.0.0.1:18888` | 只允许 `127.0.0.1` / `::1` / `localhost` |
 | `allowHttp` | bool | `false` | 是否允许 `http://` 上游；默认关闭以防 Key 明文出网 |
-| `allowedUpstreamHosts` | []string | `[]`（shipped `config.json` 已填 2 个上游域名） | 上游 host 白名单（只填域名，可带端口；比较时会归一化端口/方括号/尾点/大小写，不要带协议或路径）。为空允许所有但启动打风险提示；**填上后，本机恶意网页借网关盲打内网（localhost CSRF）会被 403 挡住**——单人本机场景最便宜的安全修复 |
+| `allowedUpstreamHosts` | []string | `[]`（shipped `config.json` 已填 3 个上游域名） | 上游 host 白名单（只填域名，可带端口；比较时会归一化端口/方括号/尾点/大小写，不要带协议或路径）。为空允许所有但启动打风险提示；**填上后，本机恶意网页借网关盲打内网（localhost CSRF）会被 403 挡住**——单人本机场景最便宜的安全修复 |
 | `maxBodyBytes` | int | `16777216` | 重试路径请求体上限（16MB）。`/messages` 等端点带长上下文 / 图片时请求常超几百 KB，默认值留足余量；透传路径默认不受此限制，但命中需要改 body 的 `requestRules` 时，缓冲同样受此上限约束 |
 | `logLevel` | string | `info` | `debug` / `info` / `warn` / `error` |
 | `controlEnabled` | bool | `false`（shipped `config.json` 为 `true`） | 启用 `/__control/` 本地控制台（状态 / 日志尾部 / 优雅停止）；见 [运维与限制](operations.md#本地控制台) |
@@ -93,7 +105,7 @@
 | `quotaExhaustedPatterns` | []string | 见示例 | 明确配额耗尽子串（大小写不敏感） |
 | `rateLimitPatterns` | []string | 见示例 | 明确瞬时限流子串（大小写不敏感） |
 | `ambiguousQuotaPatterns` | []string | `["insufficient_quota"]` | 模糊配额子串（大小写不敏感）：命中后走 `ambiguousRamp` 并重试，不直接判定配额耗尽。可删空以关闭该语义信号 |
-| `requestRules` | []RequestRule | `[]`（shipped `config.json` 含 SenseNova 图片规则） | 请求改写规则数组，字段见下表；未命中的请求完全不受影响 |
+| `requestRules` | []RequestRule | `[]`（shipped `config.json` 含 SenseNova 图片规则与 Qwen Embedding `dimensions` 规则） | 请求改写规则数组，字段见下表；未命中的请求完全不受影响 |
 
 ## requestRules 字段
 
